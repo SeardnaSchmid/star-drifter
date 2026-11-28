@@ -5,7 +5,6 @@ signal primary_action
 const ACTIONS := [&"thrust_left", &"thrust_right", &"thrust_forward", &"thrust_reverse"]
 var stick: VirtualJoystick
 var fire_finger := -1
-var brake_finger := -1
 var drift := Vector2.ZERO
 var thrust_arrow := Vector2.ZERO
 var fire_position := Vector2.ZERO
@@ -37,7 +36,6 @@ func clear() -> void:
 	stick.anchor_left = 0.5
 	stick.offset_left = 0
 	fire_finger = -1
-	brake_finger = -1
 	queue_redraw()
 
 func thrust_input() -> Vector2:
@@ -48,15 +46,7 @@ func _input(event: InputEvent) -> void:
 		primary_action.emit()
 		get_viewport().set_input_as_handled()
 	elif event is InputEventScreenTouch:
-		if not event.pressed and event.index == brake_finger:
-			brake_finger = -1
-			queue_redraw()
-			get_viewport().set_input_as_handled()
-		elif event.pressed and not event.canceled and brake_finger < 0 and brake_area().has_point(event.position):
-			brake_finger = event.index
-			queue_redraw()
-			get_viewport().set_input_as_handled()
-		elif not event.pressed and event.index == fire_finger:
+		if not event.pressed and event.index == fire_finger:
 			fire_finger = -1
 			queue_redraw()
 
@@ -69,9 +59,6 @@ func _unhandled_input(event: InputEvent) -> void:
 			queue_redraw()
 			get_viewport().set_input_as_handled()
 
-func brake_area() -> Rect2:
-	return Rect2(22, size.y - 90, 154, 66)
-
 func show_drift(value: Vector2) -> void:
 	if not drift.is_equal_approx(value):
 		drift = value
@@ -82,13 +69,75 @@ func show_thrust(value: Vector2) -> void:
 		thrust_arrow = value
 		queue_redraw()
 
+enum Calibration { NONE, ALIGN, DONE }
+var calibration := Calibration.NONE
+var calibration_progress := 0.0
+var pose_offset := Vector2.ZERO
+var pose_pitch := 0.0
+var pose_target := 50.0
+const CAL_RADIUS := 70.0
+const CAL_TOLERANCE_RADIUS := 22.0
+const OK_COLOR := Color("#7fffd4")
+const OFF_COLOR := Color("#ffb066")
+
+# ALIGN: progress = hold 0..1, offset = pose error / tolerance (1 = edge, game axes).
+# DONE: progress = fade-out 0..1.
+func show_calibration(state: Calibration, progress := 0.0, offset := Vector2.ZERO, pitch := 0.0, target := 50.0) -> void:
+	if state == Calibration.NONE and calibration == Calibration.NONE:
+		return
+	calibration = state
+	calibration_progress = progress
+	pose_offset = offset
+	pose_pitch = pitch
+	pose_target = target
+	queue_redraw()
+
+func draw_calibration() -> void:
+	var center := size * 0.5
+	var font := ThemeDB.fallback_font
+	match calibration:
+		Calibration.ALIGN:
+			var inside := pose_offset.length() <= 1.0
+			var color := OK_COLOR if inside else OFF_COLOR
+			# Attitude target: the dot is where the ship would push; bring it to the centre.
+			draw_arc(center, CAL_RADIUS, 0, TAU, 64, Color(1, 1, 1, 0.15), 6, true)
+			if calibration_progress > 0:
+				draw_arc(center, CAL_RADIUS, -PI / 2, -PI / 2 + TAU * clampf(calibration_progress, 0, 1), 64, OK_COLOR, 6, true)
+			draw_arc(center, CAL_TOLERANCE_RADIUS, 0, TAU, 40, Color(OK_COLOR, 0.7), 1.5, true)
+			var dot := Vector2(pose_offset.x, -pose_offset.y) * CAL_TOLERANCE_RADIUS
+			dot = dot.limit_length(CAL_RADIUS - 8)
+			draw_line(center, center + dot, Color(color, 0.5), 2, true)
+			draw_circle(center + dot, 7, color)
+			draw_side_view(center + Vector2(CAL_RADIUS + 70, 20), color)
+			var hint := "Grundhaltung: %d° zu dir neigen, seitlich gerade" % roundi(pose_target)
+			if inside:
+				hint = "Genau so halten …"
+			draw_string(font, center + Vector2(-CAL_RADIUS * 3, CAL_RADIUS + 30), hint,
+				HORIZONTAL_ALIGNMENT_CENTER, CAL_RADIUS * 6, 16, Color("#c0d3e4"))
+			draw_string(font, center + Vector2(-CAL_RADIUS * 3, CAL_RADIUS + 52),
+				"Neigung %d° / %d°   ·   seitlich %+d°" % [roundi(pose_pitch), roundi(pose_target), roundi(pose_offset.x * 6.0)],
+				HORIZONTAL_ALIGNMENT_CENTER, CAL_RADIUS * 6, 14, Color(color, 0.9))
+		Calibration.DONE:
+			var t := clampf(calibration_progress, 0, 1)
+			var color := Color(0.5, 1, 0.7, 1.0 - t)
+			draw_arc(center, CAL_RADIUS * (1.0 + 0.5 * t), 0, TAU, 64, color, 6 * (1.0 - t) + 1, true)
+			draw_polyline(PackedVector2Array([center + Vector2(-16, 0), center + Vector2(-4, 12), center + Vector2(18, -14)]), color, 5, true)
+
+# Side view of the phone: table line, target angle (ghost) and the current angle.
+func draw_side_view(pivot: Vector2, color: Color) -> void:
+	var length := 54.0
+	draw_line(pivot + Vector2(-12, 0), pivot + Vector2(length + 12, 0), Color(1, 1, 1, 0.3), 2, true)
+	var target := pivot + Vector2(cos(deg_to_rad(pose_target)), -sin(deg_to_rad(pose_target))) * length
+	draw_dashed_line(pivot, target, Color(OK_COLOR, 0.6), 2, 5, true)
+	var current_angle := deg_to_rad(clampf(pose_pitch, -10, 100))
+	var tip := pivot + Vector2(cos(current_angle), -sin(current_angle)) * length
+	draw_line(pivot, tip, color, 6, true)
+	draw_arc(pivot, 20, -deg_to_rad(pose_target), 0, 16, Color(OK_COLOR, 0.5), 1, true)
+	draw_string(ThemeDB.fallback_font, pivot + Vector2(-8, 22), "Seitenansicht", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(1, 1, 1, 0.45))
+
 func _draw() -> void:
-	if DisplayServer.is_touchscreen_available():
-		var area := brake_area()
-		draw_rect(area, Color("#24646a") if brake_finger >= 0 else Color("#162938e8"))
-		draw_rect(area, Color("#77c9ca"), false, 2)
-		draw_string(ThemeDB.fallback_font, area.position + Vector2(0, 40), "Bremse halten",
-			HORIZONTAL_ALIGNMENT_CENTER, area.size.x, 18)
+	if calibration != Calibration.NONE:
+		draw_calibration()
 	if drift.length() > 0.15:
 		var direction := drift.normalized()
 		var start := size * 0.5 + direction * 25

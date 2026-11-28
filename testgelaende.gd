@@ -3,6 +3,7 @@ extends "res://flight.gd"
 # (straight run, stopping, strafing, slalom, return) with split times.
 
 const GATE_WIDTH := 5.0
+const SLALOM_WIDTH := 7.0
 const PAD_RADIUS := 2.5
 const PAD_SPEED := 0.8
 const PAD_HOLD := 0.6
@@ -11,7 +12,7 @@ const TRAIL_LENGTH := 80
 
 static var best_time := INF
 
-# kind, position, gate normal (yaw in degrees, 0 = gate faces -z), drill name
+# kind, position, gate normal (yaw in degrees, 0 = gate faces -z), drill name, [gate width]
 var checkpoints := [
 	["gate", Vector3(0, 0, 2), 0.0, "Geradeaus"],
 	["gate", Vector3(0, 0, -8), 0.0, "Geradeaus"],
@@ -20,10 +21,10 @@ var checkpoints := [
 	["gate", Vector3(9, 0, -28), 90.0, "Seitwärts, Bug bleibt vorn"],
 	["gate", Vector3(18, 0, -28), 90.0, "Seitwärts, Bug bleibt vorn"],
 	["pad", Vector3(26, 0, -28), 0.0, "Stopp im Feld"],
-	["gate", Vector3(22, 0, -18), 0.0, "Slalom"],
-	["gate", Vector3(30, 0, -9), 0.0, "Slalom"],
-	["gate", Vector3(22, 0, 0), 0.0, "Slalom"],
-	["gate", Vector3(30, 0, 9), 0.0, "Slalom"],
+	["gate", Vector3(21, 0, -17), 0.0, "Slalom", SLALOM_WIDTH],
+	["gate", Vector3(31, 0, -6), 0.0, "Slalom", SLALOM_WIDTH],
+	["gate", Vector3(21, 0, 5), 0.0, "Slalom", SLALOM_WIDTH],
+	["gate", Vector3(31, 0, 16), 0.0, "Slalom", SLALOM_WIDTH],
 	["pad", START, 0.0, "Rückflug & Andocken"],
 ]
 var markers: Array[Node3D] = []
@@ -46,7 +47,7 @@ func _init() -> void:
 func build_level() -> void:
 	build_grid()
 	for i in range(checkpoints.size()):
-		var marker := build_pad(checkpoints[i][1]) if checkpoints[i][0] == "pad" else build_gate(checkpoints[i][1], checkpoints[i][2])
+		var marker := build_pad(checkpoints[i][1]) if checkpoints[i][0] == "pad" else build_gate(checkpoints[i][1], checkpoints[i][2], gate_width(i))
 		var label := Label3D.new()
 		label.text = str(i + 1)
 		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
@@ -78,7 +79,10 @@ func build_grid() -> void:
 	grid.mesh = lines
 	add_child(grid)
 
-func build_gate(pos: Vector3, yaw_degrees: float) -> Node3D:
+func gate_width(index: int) -> float:
+	return checkpoints[index][4] if checkpoints[index].size() > 4 else GATE_WIDTH
+
+func build_gate(pos: Vector3, yaw_degrees: float, width: float) -> Node3D:
 	var gate := Node3D.new()
 	add_child(gate)
 	gate.position = pos
@@ -86,14 +90,14 @@ func build_gate(pos: Vector3, yaw_degrees: float) -> Node3D:
 	for side in [-1, 1]:
 		var post := StaticBody3D.new()
 		gate.add_child(post)
-		post.position = Vector3(side * GATE_WIDTH * 0.5, 0, 0)
+		post.position = Vector3(side * width * 0.5, 0, 0)
 		var collider := CollisionShape3D.new()
 		var shape := BoxShape3D.new()
 		shape.size = Vector3(0.5, 1.6, 0.5)
 		collider.shape = shape
 		post.add_child(collider)
 		block(post, Vector3.ZERO, shape.size, Color.WHITE)
-	block(gate, Vector3(0, -1.15, 0), Vector3(GATE_WIDTH, 0.05, 0.12), Color.WHITE)
+	block(gate, Vector3(0, -1.15, 0), Vector3(width, 0.05, 0.12), Color.WHITE)
 	return gate
 
 func build_pad(pos: Vector3) -> Node3D:
@@ -172,7 +176,7 @@ func update_level(dt: float) -> void:
 	var checkpoint: Array = checkpoints[current]
 	var target: Vector3 = checkpoint[1]
 	if checkpoint[0] == "gate":
-		if crossed_gate(target, checkpoint[2]):
+		if crossed_gate(target, checkpoint[2], gate_width(current)):
 			advance_checkpoint()
 		mission_hint.text = "Tor durchfliegen  ·  %.0f m" % ship.position.distance_to(target)
 		controls.show_recovery_target(camera.unproject_position(target), Vector2.ZERO, Color.AQUAMARINE, false)
@@ -193,14 +197,13 @@ func update_level(dt: float) -> void:
 		if pad_time > 0:
 			mission_hint.text = "Halten  ·  %d %%" % mini(100, roundi(100 * pad_time / PAD_HOLD))
 		else:
-			var brake_hint := "Bremse halten" if DisplayServer.is_touchscreen_available() else "Shift halten"
-			mission_hint.text = "Im Feld stoppen  ·  %.0f m  ·  %.1f / ≤ %.1f m/s  ·  %s" % [distance, velocity.length(), PAD_SPEED, brake_hint]
+			mission_hint.text = "Im Feld stoppen  ·  %.0f m  ·  %.1f / ≤ %.1f m/s" % [distance, velocity.length(), PAD_SPEED]
 		controls.show_recovery_target(camera.unproject_position(target), screen_motion(-velocity), Color.AQUAMARINE, distance <= 8.0)
 	if not finished:
 		status.text = "%d/%d  %s  ·  %.1f s" % [current + 1, checkpoints.size(), checkpoints[current][3], run_time]
 	last_position = ship.position
 
-func crossed_gate(center: Vector3, yaw_degrees: float) -> bool:
+func crossed_gate(center: Vector3, yaw_degrees: float, width: float) -> bool:
 	var normal := Vector3.FORWARD.rotated(Vector3.UP, deg_to_rad(yaw_degrees))
 	var before := (last_position - center).dot(normal)
 	var after := (ship.position - center).dot(normal)
@@ -209,9 +212,9 @@ func crossed_gate(center: Vector3, yaw_degrees: float) -> bool:
 	var t := before / (before - after)
 	var crossing := last_position.lerp(ship.position, t)
 	var offset := absf((crossing - center).dot(normal.cross(Vector3.UP)))
-	if offset > GATE_WIDTH * 0.5 and offset < GATE_WIDTH * 2:
+	if offset > width * 0.5 and offset < width * 2:
 		log_event("gate n=%d miss offset=%.2f" % [current + 1, offset])
-	return offset <= GATE_WIDTH * 0.5
+	return offset <= width * 0.5
 
 func advance_checkpoint() -> void:
 	splits.append(run_time)

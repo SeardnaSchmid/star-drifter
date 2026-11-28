@@ -45,14 +45,17 @@ var overload_time := 0.0
 # Counter-tilt against the current drift is braking: never flip for it.
 const BRAKE_INTENT_DOT := -0.5
 const BRAKE_INTENT_SPEED := 0.5
-var neutral_pitch := deg_to_rad(15)
+# Fixed home pose: phone tipped this far toward the player, level sideways.
+@export_range(10, 80) var home_pitch_deg := 50.0
+var neutral_pitch := deg_to_rad(50)
 var tilt_input := Vector2.ZERO
 @export_range(0, 0.6, 0.01) var gravity_strength := 0.28
 # Effective radii in metres; larger objects exert a stronger pull at a distance.
 var gravity_sources: Dictionary[Node3D, float] = {}
 var neutral_tilt := 0.0
-const CALIBRATION_HOLD_SECONDS := 0.65
-const MIN_PLAY_PITCH := 8.0
+# Guide into the home pose: within tolerance for this long, then thrust is live.
+const ALIGN_TOLERANCE_DEGREES := 6.0
+const ALIGN_HOLD_SECONDS := 0.35
 const TILT_DEADZONE_DEGREES := 3.0
 const FULL_THRUST_TILT_DEGREES := 26.0
 # Flight telemetry to logcat (debug builds on Android), read by tools/analyze_flight.py.
@@ -61,12 +64,14 @@ const LOG_INTERVAL := 0.1
 var log_timer := 0.0
 var tilt_degrees := Vector2.ZERO
 var was_colliding := false
-var require_play_pose := false
 var calibration_feedback := 0.0
 var sensor_wait := 0.0
-var calibration_sum := Vector3.ZERO
 var calibration_time := 0.0
 var needs_calibration := false
+# Offset from the home pose in game terms (deg): x = push right, y = push up.
+var pose_offset := Vector2.ZERO
+var current_pitch_deg := 0.0
+const CALIBRATION_DONE_FLASH := 0.6
 # Phone lying flat and still (on a table): ignore tilt and hold position.
 const FLAT_ENTER_DEGREES := 6.0
 const STILL_DEGREES := 1.2
@@ -229,7 +234,7 @@ func _ready() -> void:
 		calibrate.offset_right = -128
 		calibrate.offset_top = 12
 		calibrate.offset_bottom = 64
-		calibrate.text = "Lage nullen"
+		calibrate.text = "Grundhaltung"
 		calibrate.focus_mode = Control.FOCUS_NONE
 		calibrate.pressed.connect(calibrate_tilt)
 
@@ -417,12 +422,11 @@ func update_shots(dt: float) -> void:
 			shots.erase(shot)
 			shot.queue_free()
 
-func calibrate_tilt(automatic := false) -> void:
-	require_play_pose = automatic
+# Show the home-pose guide; tilt control resumes once the phone is in it.
+func calibrate_tilt(_automatic := false) -> void:
 	calibration_feedback = 0
 	sensor_wait = 0
 	calibration_time = 0
-	calibration_sum = Vector3.ZERO
 	needs_calibration = true
 	tilt_input = Vector2.ZERO
 	standby = false
@@ -447,21 +451,18 @@ func update_steering(dt: float, gravity: Vector3) -> void:
 	if update_standby(dt, direction):
 		return
 	if needs_calibration:
-		if require_play_pose and pitch_angle(direction) < deg_to_rad(MIN_PLAY_PITCH):
-			calibration_sum = Vector3.ZERO
+		current_pitch_deg = rad_to_deg(pitch_angle(direction))
+		pose_offset = Vector2(rad_to_deg(roll_angle(direction)), home_pitch_deg - current_pitch_deg)
+		if pose_offset.length() <= ALIGN_TOLERANCE_DEGREES:
+			calibration_time += dt
+			if calibration_time >= ALIGN_HOLD_SECONDS:
+				neutral_tilt = 0
+				neutral_pitch = deg_to_rad(home_pitch_deg)
+				needs_calibration = false
+				calibration_feedback = 2.5
+				log_event("home pose reached roll=%.1f pitch=%.1f" % [pose_offset.x, current_pitch_deg])
+		else:
 			calibration_time = 0
-			return
-		if calibration_time > 0 and direction.dot(calibration_sum.normalized()) < cos(deg_to_rad(3)):
-			calibration_sum = Vector3.ZERO
-			calibration_time = 0
-		calibration_sum += direction * dt
-		calibration_time += dt
-		if calibration_time >= CALIBRATION_HOLD_SECONDS:
-			neutral_tilt = roll_angle(calibration_sum.normalized())
-			neutral_pitch = pitch_angle(calibration_sum.normalized())
-			needs_calibration = false
-			calibration_feedback = 2.5
-			log_event("calibrated roll=%.1f pitch=%.1f" % [rad_to_deg(neutral_tilt), rad_to_deg(neutral_pitch)])
 		return
 	var offset := roll_angle(direction) - neutral_tilt
 	var blend := 1 - exp(-16 * dt)
@@ -522,7 +523,8 @@ func _physics_process(dt: float) -> void:
 	var stick := controls.thrust_input()
 	var keys := Vector2(int(right) - int(left), int(accelerate) - int(reverse))
 	var translation := (tilt_input + keys).limit_length()
-	var braking: bool = standby or controls.brake_finger >= 0 or Input.is_physical_key_pressed(KEY_SHIFT)
+	# Only standby holds position; there is no manual brake.
+	var braking := standby
 	var turn_limit := deg_to_rad(MAX_TURN_RATE_DEGREES)
 	if stick.length_squared() > 0.18 * 0.18:
 		target_heading = atan2(-stick.x, stick.y)
@@ -583,15 +585,19 @@ func _physics_process(dt: float) -> void:
 	if standby:
 		status.text = "Standby  ·  Handy liegt flach, Schiff hält Position"
 	elif needs_calibration:
-		if sensor_wait >= 1:
-			status.text = "Warte auf den Lagesensor …"
-		elif require_play_pose and is_zero_approx(calibration_time):
-			status.text = "Handy anheben und leicht zu dir neigen"
-		else:
-			var progress := floori(10 * calibration_time / CALIBRATION_HOLD_SECONDS) * 10
-			status.text = "Handy in Spielhaltung ruhig halten  ·  %d %%" % progress
-	elif calibration_feedback > 0:
-		status.text = "✓ Null-Lage gespeichert  ·  In dieser Haltung bleiben die Düsen aus"
+		status.text = "Warte auf den Lagesensor …" if sensor_wait >= 1 else "Grundhaltung einnehmen"
+	update_calibration_overlay()
+
+func update_calibration_overlay() -> void:
+	if standby:
+		controls.show_calibration(controls.Calibration.NONE)
+	elif needs_calibration:
+		controls.show_calibration(controls.Calibration.ALIGN, calibration_time / ALIGN_HOLD_SECONDS,
+			pose_offset / ALIGN_TOLERANCE_DEGREES, current_pitch_deg, home_pitch_deg)
+	elif calibration_feedback > 2.5 - CALIBRATION_DONE_FLASH:
+		controls.show_calibration(controls.Calibration.DONE, 1.0 - (calibration_feedback - (2.5 - CALIBRATION_DONE_FLASH)) / CALIBRATION_DONE_FLASH)
+	else:
+		controls.show_calibration(controls.Calibration.NONE)
 
 func gravity_at(point: Vector3) -> Vector3:
 	var pull := Vector3.ZERO
