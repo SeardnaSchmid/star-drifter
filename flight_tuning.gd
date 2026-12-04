@@ -14,6 +14,8 @@ const PARAMETERS := [
 	{"id": "boost", "key": KEY_F10, "label": "Nachbrenner-Tempo", "unit": "m/s", "min": 2.0, "max": 410.0, "step": 5.0},
 	{"id": "zoom_near", "key": 0, "label": "Flugzoom · Nahgrenze", "unit": "m", "min": 60.0, "max": 4000.0, "step": 25.0},
 	{"id": "zoom_far", "key": 0, "label": "Flugzoom · Ferngrenze", "unit": "m", "min": 60.0, "max": 4000.0, "step": 25.0},
+	{"id": "thrust_view", "key": 0, "label": "Düsenanzeige", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0,
+		"choices": ["Eingabe", "Echter Schub"]},
 ]
 
 var values: Dictionary
@@ -170,7 +172,9 @@ func refresh() -> void:
 	var parameter: Dictionary = PARAMETERS[selected]
 	var value: float = values[parameter.id]
 	var amount := "%.0f" % value if is_equal_approx(value, roundf(value)) else "%.1f" % value
-	readout.text = "%s %s" % [amount, parameter.unit]
+	if parameter.has("choices"):
+		amount = parameter.choices[clampi(roundi(value), 0, parameter.choices.size() - 1)]
+	readout.text = ("%s %s" % [amount, parameter.unit]).strip_edges()
 	subtract.disabled = value <= minimum(parameter)
 	add.disabled = value >= maximum(parameter)
 	hint.text = "Werte werden im Flug sofort wirksam. F4 · Parameter wählen"

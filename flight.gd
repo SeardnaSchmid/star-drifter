@@ -23,6 +23,10 @@ var max_turn_deg := 85.0
 # Camera / visuals scale with ship size (1 = medium fighter).
 var zoom := 1.0
 var exhaust: Array[Node3D] = []
+var exhaust_materials: Array[ShaderMaterial] = []
+# true: nozzles show the thrust that really changes the velocity (quiet at the
+# speed cap); false: they show the pilot's input.
+var nozzles_show_real_thrust := true
 var yaw_rate := 0.0
 var target_heading := 0.0
 
@@ -147,23 +151,33 @@ func block(parent: Node3D, pos: Vector3, size: Vector3, color: Color) -> MeshIns
 	part.position = pos
 	return part
 
-func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.16) -> void:
+func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.16, main := false) -> void:
 	var jet := MeshInstance3D.new()
 	var cone := CylinderMesh.new()
 	reach *= zoom
-	cone.bottom_radius = width * zoom
-	cone.top_radius = 0
 	cone.height = reach
+	var shader_material: ShaderMaterial = null
 	if hull.id == Catalog.PLAYER_FRIGATE:
-		var plasma := ShaderMaterial.new()
-		plasma.shader = preload("res://frigate_exhaust.gdshader")
-		plasma.set_shader_parameter("plume_length", reach)
-		cone.material = plasma
+		shader_material = ShaderMaterial.new()
+		shader_material.set_shader_parameter("plume_length", reach)
+		if main:
+			# Fusion torch: a hot core that narrows to a point.
+			shader_material.shader = preload("res://frigate_exhaust.gdshader")
+			cone.bottom_radius = width * zoom
+			cone.top_radius = 0
+		else:
+			# Cold-gas thruster: a pale puff that widens as it leaves the nozzle.
+			shader_material.shader = preload("res://cold_gas.gdshader")
+			cone.bottom_radius = width * zoom * 0.45
+			cone.top_radius = width * zoom * 2.4
+		cone.material = shader_material
 		jet.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	else:
 		var material := StandardMaterial3D.new()
 		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		material.albedo_color = Color("#74eeff")
+		cone.bottom_radius = width * zoom
+		cone.top_radius = 0
 		cone.material = material
 	jet.mesh = cone
 	var plume := Node3D.new()
@@ -174,6 +188,7 @@ func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.1
 	jet.position.y = reach * 0.5
 	plume.hide()
 	exhaust.append(plume)
+	exhaust_materials.append(shader_material)
 
 func build_course() -> void:
 	var points := [Vector2(-4.8, 7), Vector2(3, -3), Vector2(-3, -10), Vector2(4, -18),
@@ -218,7 +233,7 @@ func _ready() -> void:
 	turrets = build_weapon_mounts(ship, hull)
 	if hull.id == Catalog.PLAYER_FRIGATE:
 		for nozzle in Catalog.patrol_nozzles(length_m, beam_m):
-			add_exhaust(nozzle.at, nozzle.direction, nozzle.plume, nozzle.radius * 0.38)
+			add_exhaust(nozzle.at, nozzle.direction, nozzle.plume, nozzle.radius * (0.5 if nozzle.direction == Vector3.BACK else 0.38), nozzle.direction == Vector3.BACK)
 	else:
 		add_exhaust(Vector3.BACK * length_m / 2, Vector3.BACK, 1.2)
 		add_exhaust(Vector3.FORWARD * length_m / 2, Vector3.FORWARD, 0.7)
@@ -1049,7 +1064,8 @@ func _physics_process(dt: float) -> void:
 	if mouse_flight:
 		var projected := screen_motion(applied_force / thrust_n)
 		thrust_indicator = Vector2(projected.x, -projected.y)
-	controls.show_thrust(thrust_indicator.limit_length(), camera.unproject_position(ship.position))
+	# Mouse flight shows thrust on the nozzles themselves instead of an arrow.
+	controls.show_thrust(Vector2.ZERO if mouse_flight else thrust_indicator.limit_length(), camera.unproject_position(ship.position))
 	# Mouse flight reads motion from the passing dust instead of a drift arrow.
 	controls.show_drift(Vector2.ZERO if mouse_flight else screen_motion(velocity))
 
@@ -1160,31 +1176,47 @@ func advance_flight(dt: float, translation: Vector2, braking := false, turn_limi
 		translation.y = lerpf(translation.y, 3.0, boost)
 	elif not braking:
 		translation = assisted_translation(translation, dt)
-	var nozzle_power: Array[float]
+	var yaw_command := 0.0
 	if hull.id == Catalog.PLAYER_FRIGATE:
-		var yaw_command := clampf((yaw_rate - previous_yaw_rate) / maxf(0.001, angular_accel * dt), -1.0, 1.0)
+		yaw_command = clampf((yaw_rate - previous_yaw_rate) / maxf(0.001, angular_accel * dt), -1.0, 1.0)
 		# The opposite fore and aft jets share their output with lateral translation.
-		var lateral := translation.x * (1.0 - absf(yaw_command))
-		var fore := lateral - yaw_command
-		var aft := lateral + yaw_command
-		translation.x = lateral
-		nozzle_power = [translation.y, -translation.y, -translation.y, fore, -fore, aft, -aft]
-	else:
-		nozzle_power = [translation.y, -translation.y, translation.x, -translation.x]
+		translation.x *= 1.0 - absf(yaw_command)
 	var longitudinal_force := thrust_n if translation.y >= 0 else reverse_force_n
 	var force := ship.basis.x * translation.x * lateral_force_n - ship.basis.z * translation.y * longitudinal_force
 	if braking:
 		force *= brake_thrust_multiplier
 	var powered_speed := powered_speed_limit(boost)
+	var before := velocity
 	velocity = (velocity + force * dt / flight_mass).limit_length(maxf(powered_speed, velocity.length()))
+	# Real-thrust view: nozzles only fire as hard as they actually change the
+	# velocity, so the main engine goes quiet once the speed cap is reached.
+	var shown := translation
+	if nozzles_show_real_thrust and not force.is_zero_approx():
+		shown *= clampf((velocity - before).length() * flight_mass / (force.length() * dt), 0.0, 1.0)
+	show_nozzles(shown, yaw_command)
+	return force
 
+func show_nozzles(command: Vector2, yaw_command: float) -> void:
+	var nozzle_power: Array[float]
+	if hull.id == Catalog.PLAYER_FRIGATE:
+		var fore := command.x - yaw_command
+		var aft := command.x + yaw_command
+		nozzle_power = [command.y, -command.y, -command.y, fore, -fore, aft, -aft]
+	else:
+		nozzle_power = [command.y, -command.y, command.x, -command.x]
 	for index in range(exhaust.size()):
 		var power: float = nozzle_power[index]
 		var plume := exhaust[index]
 		plume.visible = power > 0.01
-		plume.scale.y = maxf(0.01, power)
-
-	return force
+		# Above full thrust (cruise, boost) the torch grows less than linearly
+		# and gets a little wider, so the modes stay readable without huge plumes.
+		var overdrive := maxf(power - 1.0, 0.0)
+		var length := minf(power, 1.0) + overdrive * 0.5
+		var girth := 1.0 + overdrive * 0.15
+		plume.scale = Vector3(girth, maxf(0.01, length), girth)
+		var material := exhaust_materials[index]
+		if material:
+			material.set_shader_parameter("power", power)
 
 func nozzle_commands(world_force: Vector3) -> Vector2:
 	var local := ship.basis.inverse() * world_force

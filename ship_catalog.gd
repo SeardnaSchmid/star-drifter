@@ -167,7 +167,7 @@ static func mass_properties(hull_mass: float, length: float, beam: float, role: 
 
 static func patrol_nozzles(length: float, beam: float) -> Array[Dictionary]:
 	return [
-		{"at": Vector3(0, 0.2, length * 0.50), "direction": Vector3.BACK, "radius": 2.4, "plume": 3.8},
+		{"at": Vector3(0, 0.2, length * 0.50), "direction": Vector3.BACK, "radius": 2.4, "plume": 5.5},
 		{"at": Vector3(-beam * 0.14, 0.1, -length * 0.49), "direction": Vector3.FORWARD, "radius": 0.85, "plume": 1.9},
 		{"at": Vector3(beam * 0.14, 0.1, -length * 0.49), "direction": Vector3.FORWARD, "radius": 0.85, "plume": 1.9},
 		{"at": Vector3(-beam * 0.365, 0.05, -length * PATROL_RCS_ARM), "direction": Vector3.LEFT, "radius": 0.62, "plume": 1.55},

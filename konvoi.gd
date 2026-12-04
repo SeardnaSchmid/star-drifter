@@ -95,7 +95,7 @@ const BOOST_SECONDS := 2.0
 # Flight values the pilot tuned in for the patrol frigate; F4 starts from these.
 const FRIGATE_TUNING := {
 	"speed": 100.0, "turn": 93.0, "thrust": 50.0, "brake": 70.0, "cruise": 225.0,
-	"lateral": 15.1, "boost": 150.0, "zoom_near": 60.0, "zoom_far": 300.0,
+	"lateral": 15.1, "boost": 150.0, "zoom_near": 60.0, "zoom_far": 300.0, "thrust_view": 1.0,
 }
 const RECHARGE_SECONDS := 5.0
 var boost_charge := BOOST_SECONDS
@@ -146,6 +146,7 @@ func apply_hull() -> void:
 		"brake": 100.0, "cruise": CRUISE_SPEED,
 		"lateral": lateral_force_n / mass_kg, "boost": max_speed_mps,
 		"zoom_near": maxf(FLIGHT_ZOOM_NEAR, minimum_view()), "zoom_far": FLIGHT_ZOOM_FAR,
+		"thrust_view": 1.0,
 	}
 	if hull.id == Catalog.PLAYER_FRIGATE:
 		stock.merge(FRIGATE_TUNING, true)
@@ -161,6 +162,7 @@ func apply_flight_tuning(values: Dictionary) -> void:
 	lateral_force_n = float(values["lateral"]) * mass_kg
 	brake_thrust_multiplier = 1.25 * float(values["brake"]) / 100.0
 	cruise_travel_speed = values["cruise"]
+	nozzles_show_real_thrust = values["thrust_view"] >= 0.5
 	if not overview_selected:
 		combat_zoom = clamped_flight_zoom(combat_zoom)
 
