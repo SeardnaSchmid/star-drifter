@@ -1,10 +1,47 @@
 shader_type canvas_item;
 render_mode unshaded;
 
-uniform vec2 flight_offset;
+// Camera drift in screen units; the far layers move less than the near ones.
+uniform vec2 drift = vec2(0.0);
 
 float hash(vec2 cell) {
-	return fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
+	vec3 p = fract(vec3(cell.xyx) * 0.1031);
+	p += dot(p, p.yzx + 33.33);
+	return fract((p.x + p.y) * p.z);
+}
+
+float noise(vec2 point) {
+	vec2 cell = floor(point);
+	vec2 local = fract(point);
+	local = local * local * (3.0 - 2.0 * local);
+	return mix(mix(hash(cell), hash(cell + vec2(1.0, 0.0)), local.x),
+		mix(hash(cell + vec2(0.0, 1.0)), hash(cell + vec2(1.0, 1.0)), local.x), local.y);
+}
+
+const mat2 TURN = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8));
+
+float fbm(vec2 point) {
+	float sum = 0.0;
+	float amplitude = 0.5;
+	for (int octave = 0; octave < 5; octave++) {
+		sum += noise(point) * amplitude;
+		point = TURN * point * 2.03 + 17.0;
+		amplitude *= 0.5;
+	}
+	return sum;
+}
+
+// Thin bright ridges where the noise crosses its midpoint: wispy strands.
+float strands(vec2 point) {
+	float sum = 0.0;
+	float amplitude = 0.55;
+	for (int octave = 0; octave < 4; octave++) {
+		float ridge = 1.0 - abs(noise(point) * 2.0 - 1.0);
+		sum += pow(ridge, 6.0) * amplitude;
+		point = TURN * point * 2.1 + 9.0;
+		amplitude *= 0.55;
+	}
+	return sum;
 }
 
 float star_field(vec2 point, float spacing, float radius) {
@@ -19,30 +56,33 @@ float star_field(vec2 point, float spacing, float radius) {
 
 void fragment() {
 	float aspect = SCREEN_PIXEL_SIZE.y / SCREEN_PIXEL_SIZE.x;
-	vec2 point = vec2((UV.x - 0.5) * aspect, UV.y);
-	vec3 color = mix(vec3(0.018, 0.034, 0.068), vec3(0.027, 0.060, 0.115), UV.x);
-	float far_stars = star_field(point + flight_offset * 0.0045, 36.0, 0.065);
-	float near_stars = star_field(point + flight_offset * 0.010, 15.0, 0.065);
-	color += far_stars * vec3(0.30, 0.40, 0.54);
-	color += near_stars * vec3(0.68, 0.81, 0.94);
+	vec2 screen = vec2((UV.x - 0.5) * aspect, UV.y);
+	vec2 far = screen + drift * 0.015;
+	vec2 near = screen + drift * 0.04;
 
-	// The planet's centre sits just outside the right edge at the start.
-	vec2 planet_center = vec2(aspect * 0.5 + 0.19, 0.67);
-	vec2 disk = (point - planet_center + flight_offset * 0.0032) / 0.67;
-	float radius = length(disk);
-	float halo = exp(-max(radius - 1.0, 0.0) * 56.0);
-	color += halo * vec3(0.035, 0.16, 0.24) * smoothstep(0.2, 0.95, -disk.x);
-	if (radius < 1.0) {
-		float depth = sqrt(1.0 - radius * radius);
-		vec3 normal = vec3(disk.x, -disk.y, depth);
-		float sun = max(dot(normal, normalize(vec3(-0.8, 0.53, -0.26))), 0.0);
-		float latitude = disk.y + 0.23 * disk.x;
-		float clouds = 0.5 + 0.5 * sin(latitude * 63.0 + sin(disk.x * 9.0 + depth * 7.0) * 2.2);
-		float bands = 0.5 + 0.5 * sin(latitude * 23.0 + depth * 2.1);
-		vec3 surface = mix(vec3(0.035, 0.095, 0.16), vec3(0.19, 0.39, 0.49), bands * 0.6 + clouds * 0.4);
-		vec3 planet = surface * (0.15 + sun * 0.86);
-		planet += pow(1.0 - depth, 3.0) * (sun + 0.12) * vec3(0.11, 0.38, 0.51);
-		color = mix(planet, color, smoothstep(0.994, 1.0, radius));
-	}
+	// Domain-warped gas: large soft clouds, curled by a second noise field.
+	vec2 p = near * 1.25;
+	vec2 warp = vec2(fbm(p + vec2(1.7, 9.2)), fbm(p + vec2(8.3, 2.8)));
+	float gas = fbm(p + warp * 2.4);
+	float region = smoothstep(0.22, 0.66, fbm(far * 0.6 + vec2(3.1, 0.4)));
+	float cloud = smoothstep(0.32, 0.82, gas) * region;
+	// Stretched along one axis so the strands read as long flowing veils.
+	vec2 veil = TURN * (p + warp * 2.6);
+	float wisps = strands(vec2(veil.x * 0.55, veil.y * 1.3)) * smoothstep(0.2, 0.6, gas) * (0.3 + region);
+	// Dark dust lanes cut through the bright parts.
+	float dust = smoothstep(0.45, 0.75, fbm(p * 2.3 - warp * 1.8 + 40.0));
+
+	vec3 color = vec3(0.010, 0.014, 0.026);
+	color += vec3(0.105, 0.145, 0.245) * cloud;
+	color += vec3(0.190, 0.250, 0.360) * wisps * 0.7;
+	color *= 1.0 - dust * 0.6;
+	color += vec3(0.030, 0.042, 0.075) * region * region;
+
+	// Fine star dust gathers where the gas is densest.
+	float cluster = smoothstep(0.55, 0.9, gas * region * 1.4) * (1.0 - dust);
+	color += star_field(far + vec2(9.1, 2.3), 140.0, 0.09) * vec3(0.50, 0.60, 0.80) * cluster;
+	color += star_field(far, 59.0, 0.057) * vec3(0.24, 0.29, 0.41);
+	color += star_field(far + vec2(5.2, 3.8), 23.0, 0.047) * vec3(0.50, 0.59, 0.71);
+	color += star_field(near + vec2(1.8, 7.6), 7.0, 0.025) * vec3(0.82, 0.79, 0.70);
 	COLOR = vec4(color, 1.0);
 }

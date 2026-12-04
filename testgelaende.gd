@@ -40,12 +40,11 @@ var trail: Array[MeshInstance3D] = []
 var trail_timer := 0.0
 var was_inside_pad := false
 
-func _init() -> void:
-	other_level = "res://flight.tscn"
-	other_level_label = "Bergung"
-
 func build_level() -> void:
-	build_grid()
+	# The whole course scales with the ship, so freighters fly it at their size.
+	build_grid(4.0 * zoom, 15, -1.2 * zoom)
+	for checkpoint in checkpoints:
+		checkpoint[1] = START + (checkpoint[1] - START) * zoom
 	for i in range(checkpoints.size()):
 		var marker := build_pad(checkpoints[i][1]) if checkpoints[i][0] == "pad" else build_gate(checkpoints[i][1], checkpoints[i][2], gate_width(i))
 		var label := Label3D.new()
@@ -55,25 +54,30 @@ func build_level() -> void:
 		label.pixel_size = 0.012
 		label.position = Vector3(PAD_RADIUS + 0.6, 1.0, -PAD_RADIUS) if checkpoints[i][0] == "pad" else Vector3(0, 1.6, 0)
 		marker.add_child(label)
+		marker.scale = Vector3.ONE * zoom
 		markers.append(marker)
+	setup_telemetry()
+
+func setup_telemetry() -> void:
 	status.add_child(telemetry)
 	telemetry.position = Vector2(0, 108)
 	telemetry.add_theme_font_size_override("font_size", 13)
 	telemetry.modulate = Color("#9fb7cc")
 	telemetry.mouse_filter = Control.MOUSE_FILTER_IGNORE
 
-func build_grid() -> void:
+func build_grid(spacing: float, cells: int, height: float) -> void:
 	var lines := ImmediateMesh.new()
 	var material := StandardMaterial3D.new()
 	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	material.albedo_color = Color("#2b4a66")
 	lines.surface_begin(Mesh.PRIMITIVE_LINES, material)
-	for i in range(-15, 16):
-		var c := i * 4.0
-		lines.surface_add_vertex(Vector3(c, -1.2, -60))
-		lines.surface_add_vertex(Vector3(c, -1.2, 60))
-		lines.surface_add_vertex(Vector3(-60, -1.2, c))
-		lines.surface_add_vertex(Vector3(60, -1.2, c))
+	var extent := spacing * cells
+	for i in range(-cells, cells + 1):
+		var c := i * spacing
+		lines.surface_add_vertex(Vector3(c, height, -extent))
+		lines.surface_add_vertex(Vector3(c, height, extent))
+		lines.surface_add_vertex(Vector3(-extent, height, c))
+		lines.surface_add_vertex(Vector3(extent, height, c))
 	lines.surface_end()
 	var grid := MeshInstance3D.new()
 	grid.mesh = lines
@@ -81,6 +85,9 @@ func build_grid() -> void:
 
 func gate_width(index: int) -> float:
 	return checkpoints[index][4] if checkpoints[index].size() > 4 else GATE_WIDTH
+
+func pad_radius() -> float:
+	return PAD_RADIUS * zoom
 
 func build_gate(pos: Vector3, yaw_degrees: float, width: float) -> Node3D:
 	var gate := Node3D.new()
@@ -176,7 +183,7 @@ func update_level(dt: float) -> void:
 	var checkpoint: Array = checkpoints[current]
 	var target: Vector3 = checkpoint[1]
 	if checkpoint[0] == "gate":
-		if crossed_gate(target, checkpoint[2], gate_width(current)):
+		if crossed_gate(target, checkpoint[2], gate_width(current) * zoom):
 			advance_checkpoint()
 		mission_hint.text = "Tor durchfliegen  ·  %.0f m" % ship.position.distance_to(target)
 		controls.show_recovery_target(camera.unproject_position(target), Vector2.ZERO, Color.AQUAMARINE, false)
@@ -184,7 +191,7 @@ func update_level(dt: float) -> void:
 		var distance := ship.position.distance_to(target)
 		var disk := markers[current].get_child(0) as MeshInstance3D
 		(disk.material_override as StandardMaterial3D).albedo_color.a = 0.25 + 0.2 * sin(elapsed * 5)
-		var inside := distance <= PAD_RADIUS
+		var inside := distance <= pad_radius()
 		if inside != was_inside_pad:
 			log_event("pad n=%d %s speed=%.2f" % [current + 1, "enter" if inside else "leave", velocity.length()])
 			was_inside_pad = inside
@@ -198,7 +205,7 @@ func update_level(dt: float) -> void:
 			mission_hint.text = "Halten  ·  %d %%" % mini(100, roundi(100 * pad_time / PAD_HOLD))
 		else:
 			mission_hint.text = "Im Feld stoppen  ·  %.0f m  ·  %.1f / ≤ %.1f m/s" % [distance, velocity.length(), PAD_SPEED]
-		controls.show_recovery_target(camera.unproject_position(target), screen_motion(-velocity), Color.AQUAMARINE, distance <= 8.0)
+		controls.show_recovery_target(camera.unproject_position(target), screen_motion(-velocity), Color.AQUAMARINE, distance <= 8.0 * zoom)
 	if not finished:
 		status.text = "%d/%d  %s  ·  %.1f s" % [current + 1, checkpoints.size(), checkpoints[current][3], run_time]
 	last_position = ship.position
@@ -236,7 +243,7 @@ func update_trail(dt: float) -> void:
 	if trail_timer < TRAIL_INTERVAL or velocity.length() < 0.05:
 		return
 	trail_timer = 0
-	var crumb := block(self, ship.position + Vector3(0, -1.1, 0), Vector3(0.18, 0.02, 0.18), Color.WHITE)
+	var crumb := block(self, ship.position + Vector3(0, -1.1 * zoom, 0), Vector3(0.18, 0.02, 0.18) * zoom, Color.WHITE)
 	var material := crumb.material_override as StandardMaterial3D
 	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	# Blue when slow, orange at cruise speed and above.
@@ -248,7 +255,7 @@ func update_trail(dt: float) -> void:
 func update_telemetry() -> void:
 	var heading := fposmod(-rad_to_deg(ship.rotation.y), 360)
 	var local := ship.basis.inverse() * velocity
-	telemetry.text = "v %.2f m/s  (vor %+.2f  seit %+.2f)\nKurs %03.0f°  ·  Drehrate %+.0f°/s\nNeigung x %+.2f  y %+.2f%s" % [
+	telemetry.text = hull.name + "  ·  " + Catalog.mass_text(mass_kg) + "\nv %.2f m/s  (vor %+.2f  seit %+.2f)\nKurs %03.0f°  ·  Drehrate %+.0f°/s\nNeigung x %+.2f  y %+.2f%s" % [
 		velocity.length(), -local.z, local.x, heading, rad_to_deg(yaw_rate),
 		tilt_input.x, tilt_input.y, "  ·  STANDBY" if standby else ""]
 	if splits.size() > 0:

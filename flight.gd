@@ -6,20 +6,34 @@ extends Node3D
 @export_range(100, 20000) var thrust_n := 10000.0
 @export_range(100, 20000) var reverse_force_n := 7200.0
 @export_range(0, 10000) var lateral_force_n := 5200.0
-@export_range(100, 4000) var turning_thruster_n := 1000.0
 @export_range(1, 20) var cruise_speed_mps := 6.0
 # Hard limit for all motion, including gravity slingshots.
 @export_range(1, 30) var max_speed_mps := 8.0
 # Passive speed loss per second (~8 %/s): barely noticeable, but drift settles.
 @export_range(0, 0.5, 0.005) var passive_damping := 0.08
 const REST_SPEED := 0.03
+const Catalog := preload("res://ship_catalog.gd")
+const Session := preload("res://game_session.gd")
+const SCENE_SELECT := "res://scene_select.tscn"
+# Active hull (see ship_catalog.gd); overrides the exports above in _ready.
+var hull: Dictionary
+var hull_inertia := 1.0
+var hull_torque := 1.0
+var max_turn_deg := 85.0
+# Camera / visuals scale with ship size (1 = medium fighter).
+var zoom := 1.0
 var exhaust: Array[Node3D] = []
 var yaw_rate := 0.0
 var target_heading := 0.0
 
 var ship := CharacterBody3D.new()
 var camera := Camera3D.new()
-var space_material := ShaderMaterial.new()
+# At a screen edge the hull shifts at most 15% of the viewport from center.
+const POINTER_LOOK_AHEAD := 0.30
+const CAMERA_RESPONSE := 7.0
+var camera_lead := Vector3.ZERO
+var brake_thrust_multiplier := 1.0
+var mouse_flight := OS.has_feature("pc") and DisplayServer.get_name() != "headless"
 var cargo: Node3D
 var cargo_beacon: MeshInstance3D
 var carried_cargo: MeshInstance3D
@@ -34,7 +48,6 @@ var controls := preload("res://thumb_controls.gd").new()
 # without turning (side and reverse thrusters are weaker than the main engine).
 const TURN_TRIGGER := 1.1
 const FULL_TURN_DONE_DEGREES := 8.0
-const MAX_TURN_RATE_DEGREES := 85.0
 # Within thruster capacity the nose still eases toward the push direction,
 # scaled by tilt strength (deg/s at full tilt).
 @export_range(0, 90) var soft_align_deg_per_s := 25.0
@@ -46,8 +59,8 @@ var overload_time := 0.0
 const BRAKE_INTENT_DOT := -0.5
 const BRAKE_INTENT_SPEED := 0.5
 # Fixed home pose: phone tipped this far toward the player, level sideways.
-@export_range(10, 80) var home_pitch_deg := 50.0
-var neutral_pitch := deg_to_rad(50)
+@export_range(10, 80) var home_pitch_deg := 25.0
+var neutral_pitch := deg_to_rad(25)
 var tilt_input := Vector2.ZERO
 @export_range(0, 0.6, 0.01) var gravity_strength := 0.28
 # Effective radii in metres; larger objects exert a stronger pull at a distance.
@@ -56,8 +69,7 @@ var neutral_tilt := 0.0
 # Guide into the home pose: within tolerance for this long, then thrust is live.
 const ALIGN_TOLERANCE_DEGREES := 6.0
 const ALIGN_HOLD_SECONDS := 0.35
-const TILT_DEADZONE_DEGREES := 3.0
-const FULL_THRUST_TILT_DEGREES := 26.0
+# Deadzone and full-thrust tilt per direction come from Session.tilt (scene picker).
 # Flight telemetry to logcat (debug builds on Android), read by tools/analyze_flight.py.
 var flight_log := OS.is_debug_build() and OS.has_feature("android")
 const LOG_INTERVAL := 0.1
@@ -74,16 +86,42 @@ var current_pitch_deg := 0.0
 const CALIBRATION_DONE_FLASH := 0.6
 # Phone lying flat and still (on a table): ignore tilt and hold position.
 const FLAT_ENTER_DEGREES := 6.0
-const STILL_DEGREES := 1.2
-const STANDBY_DELAY := 0.6
+# Full forward thrust may lie flat too, so "on the table" means flat AND
+# dead still. The gyroscope tells a table from a hand within a fraction of a
+# second; without one, fall back to slow gravity-angle stillness.
+const GYRO_QUIET := 0.03
+const GYRO_DELAY := 3.5
+const STILL_DEGREES := 0.4
+const STANDBY_DELAY := 1.5
+var gyro_seen := false
+# Flight history, to undo the put-down and the waiting time: the ship ends up
+# where and how fast it was before the phone went down.
+const PUT_DOWN_SECONDS := 0.8
+const HISTORY_SIZE := 360
+var velocity_history: Array[Vector3] = []
+var position_history: Array[Vector3] = []
+# Standby shorter than this was a false alarm: resume without the pose guide.
+const STANDBY_SHORT := 3.0
+var standby_time := 0.0
 const STANDBY_EXIT_DEGREES := 5.0
 var standby := false
 var still_reference := Vector3.ZERO
 var still_time := 0.0
-@export_file("*.tscn") var other_level := "res://testgelaende.tscn"
-@export var other_level_label := "Testgelände"
 var shots: Dictionary[MeshInstance3D, float] = {}
 var elapsed := 0.0
+# Player turrets, identical in every scene: two per side, they follow the locked target.
+var turrets: Array[Node3D] = []
+var locked: Node3D
+var ring := Control.new()
+var lock_button := Button.new()
+var restart_button := Button.new()
+var hangar_button := Button.new()
+# 320 degrees of traverse each; the dead sector faces across the own hull.
+const TRAVERSE_SPEED := 220.0 * PI / 180
+const FIRE_INTERVAL := 0.12
+var fire_cooldown := 0.0
+const SHOT_SPEED := 36.0
+const SHOT_LIFETIME := 1.8
 enum Recovery { INTERCEPT, RETURN, DELIVERED }
 var recovery := Recovery.INTERCEPT
 var capture_time := 0.0
@@ -109,16 +147,24 @@ func block(parent: Node3D, pos: Vector3, size: Vector3, color: Color) -> MeshIns
 	part.position = pos
 	return part
 
-func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float) -> void:
+func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.16) -> void:
 	var jet := MeshInstance3D.new()
 	var cone := CylinderMesh.new()
-	cone.bottom_radius = 0.16
+	reach *= zoom
+	cone.bottom_radius = width * zoom
 	cone.top_radius = 0
 	cone.height = reach
-	var material := StandardMaterial3D.new()
-	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	material.albedo_color = Color("#74eeff")
-	cone.material = material
+	if hull.id == Catalog.PLAYER_FRIGATE:
+		var plasma := ShaderMaterial.new()
+		plasma.shader = preload("res://frigate_exhaust.gdshader")
+		plasma.set_shader_parameter("plume_length", reach)
+		cone.material = plasma
+		jet.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	else:
+		var material := StandardMaterial3D.new()
+		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		material.albedo_color = Color("#74eeff")
+		cone.material = material
 	jet.mesh = cone
 	var plume := Node3D.new()
 	ship.add_child(plume)
@@ -167,27 +213,26 @@ func _ready() -> void:
 	sun.rotation_degrees = Vector3(-55, -25, 0)
 	add_child(ship)
 	ship.motion_mode = CharacterBody3D.MOTION_MODE_FLOATING
-	var body := block(ship, Vector3.ZERO, Vector3(beam_m * 0.44, 0.65, length_m), Color.SKY_BLUE)
-	var wings := block(ship, Vector3(0, 0, length_m * 0.25), Vector3(beam_m, 0.24, length_m * 0.286), Color.STEEL_BLUE)
-	for part in [body, wings]:
-		var hull := CollisionShape3D.new()
-		var shape := BoxShape3D.new()
-		shape.size = part.mesh.size
-		hull.shape = shape
-		hull.position = part.position
-		ship.add_child(hull)
-	block(ship, Vector3(0, 0.3, -length_m * 0.21), Vector3(beam_m * 0.26, 0.25, length_m * 0.32), Color.WHITE)
-	add_exhaust(Vector3.BACK * length_m / 2, Vector3.BACK, 1.2)
-	add_exhaust(Vector3.FORWARD * length_m / 2, Vector3.FORWARD, 0.7)
-	add_exhaust(Vector3(-beam_m / 2, 0, length_m / 4), Vector3.LEFT, 0.65)
-	add_exhaust(Vector3(beam_m / 2, 0, length_m / 4), Vector3.RIGHT, 0.65)
+	apply_hull()
+	build_ship_visual(ship, hull)
+	turrets = build_weapon_mounts(ship, hull)
+	if hull.id == Catalog.PLAYER_FRIGATE:
+		for nozzle in Catalog.patrol_nozzles(length_m, beam_m):
+			add_exhaust(nozzle.at, nozzle.direction, nozzle.plume, nozzle.radius * 0.38)
+	else:
+		add_exhaust(Vector3.BACK * length_m / 2, Vector3.BACK, 1.2)
+		add_exhaust(Vector3.FORWARD * length_m / 2, Vector3.FORWARD, 0.7)
+		add_exhaust(Vector3(-beam_m / 2, 0, length_m / 4), Vector3.LEFT, 0.65)
+		add_exhaust(Vector3(beam_m / 2, 0, length_m / 4), Vector3.RIGHT, 0.65)
 	build_level()
 	build_space_background()
 	add_child(mission_audio)
 	mission_audio.stream = docking_sound()
 	add_child(camera)
 	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
-	camera.size = 22.0
+	camera.size = (32.0 if mouse_flight else 22.0) * zoom
+	camera.far = 200.0 * zoom
+	camera.make_current()
 	var hud := CanvasLayer.new()
 	add_child(hud)
 	hud.add_child(status)
@@ -197,7 +242,7 @@ func _ready() -> void:
 	mission_hint.add_theme_font_size_override("font_size", 14)
 	mission_hint.modulate = Color("#c0d3e4")
 	mission_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var reset := Button.new()
+	var reset := restart_button
 	hud.add_child(reset)
 	reset.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
 	reset.offset_left = -120
@@ -207,22 +252,36 @@ func _ready() -> void:
 	reset.text = "Neustart  R"
 	reset.focus_mode = Control.FOCUS_NONE
 	reset.pressed.connect(restart)
-	var level := Button.new()
+	var level := hangar_button
 	hud.add_child(level)
 	level.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
 	level.offset_left = -424 if DisplayServer.is_touchscreen_available() else -272
 	level.offset_right = level.offset_left + 144
 	level.offset_top = 12
 	level.offset_bottom = 64
-	level.text = other_level_label + "  L"
+	level.text = "Hangar  L"
 	level.focus_mode = Control.FOCUS_NONE
-	level.pressed.connect(switch_level)
+	level.pressed.connect(open_scene_select)
+	get_tree().set_quit_on_go_back(false)
 	hud.add_child(controls)
 	hud.move_child(controls, 0)
 	status.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	controls.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	controls.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	controls.primary_action.connect(fire)
+	ring.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	controls.add_child(ring)
+	ring.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	ring.draw.connect(draw_ring)
+	hud.add_child(lock_button)
+	lock_button.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	lock_button.offset_left = -120
+	lock_button.offset_right = -12
+	lock_button.offset_top = 72
+	lock_button.offset_bottom = 124
+	lock_button.text = "Ziel  Q"
+	lock_button.focus_mode = Control.FOCUS_NONE
+	lock_button.pressed.connect(cycle_target)
 	get_window().focus_exited.connect(controls.clear)
 	if DisplayServer.is_touchscreen_available():
 		calibrate_tilt(true)
@@ -251,14 +310,24 @@ func restart() -> void:
 	ship.velocity = Vector3.ZERO
 	velocity = Vector3.ZERO
 	elapsed = 0
+	velocity_history.clear()
+	position_history.clear()
 	log_event("restart level=%s" % scene_file_path.get_file())
 	mission_audio.stop()
 	controls.clear()
 	for shot in shots:
 		shot.queue_free()
 	shots.clear()
+	locked = null
+	fire_cooldown = 0
+	for turret in turrets:
+		turret.rotation.y = turret.get_meta("center")
+		sync_barrel_collider(turret)
 	reset_level()
 	update_camera()
+	lock_button.visible = not targets().is_empty()
+	ring.show()
+	ring.queue_redraw()
 
 # --- Level hooks: overridden by other levels (see testgelaende.gd). ---
 
@@ -288,8 +357,232 @@ func update_level(dt: float) -> void:
 func extra_mass() -> float:
 	return CARGO_MASS_KG if recovery == Recovery.RETURN else 0.0
 
-func switch_level() -> void:
-	get_tree().change_scene_to_file(other_level)
+func open_scene_select() -> void:
+	get_tree().change_scene_to_file(SCENE_SELECT)
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		open_scene_select()
+
+# Flight values from the hull chosen in the scene picker.
+func apply_hull() -> void:
+	Session.load_settings()
+	home_pitch_deg = Session.tilt.home_pitch
+	neutral_pitch = deg_to_rad(home_pitch_deg)
+	hull = Catalog.build(Session.hull_id, Session.nav_thrusters, Session.loaded)
+	mass_kg = hull.mass
+	length_m = hull.length
+	beam_m = hull.beam
+	thrust_n = hull.thrust
+	reverse_force_n = hull.reverse
+	lateral_force_n = hull.lateral
+	hull_torque = hull.torque
+	hull_inertia = hull.inertia
+	max_turn_deg = hull.max_turn_deg
+	cruise_speed_mps = hull.cruise
+	max_speed_mps = hull.max_speed
+	zoom = pow(length_m / 2.8, 0.65)
+	# Heavy hulls keep their momentum: passive drift loss scales with thrust/mass.
+	passive_damping *= Session.damping_percent / 100.0 * clampf(thrust_n / mass_kg / 5.0, 0.15, 1.0)
+	log_event("hull %s mass=%.0f" % [hull.id, mass_kg])
+
+# Make flat-shaded hull plating from a clockwise outline seen from above.
+func hull_plate(parent: PhysicsBody3D, outline: PackedVector2Array, dimensions: Vector3, pos: Vector3,
+		color: Color, bevel := 0.84) -> void:
+	var lower := PackedVector3Array()
+	var upper := PackedVector3Array()
+	for point in outline:
+		lower.append(Vector3(point.x * dimensions.x, -dimensions.y * 0.5, point.y * dimensions.z))
+		upper.append(Vector3(point.x * dimensions.x * bevel, dimensions.y * 0.5, point.y * dimensions.z * bevel))
+	var surface := SurfaceTool.new()
+	surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in range(1, upper.size() - 1):
+		for vertex in [upper[0], upper[i], upper[i + 1], lower[0], lower[i + 1], lower[i]]:
+			surface.add_vertex(vertex)
+	for i in range(outline.size()):
+		var next := (i + 1) % outline.size()
+		for vertex in [lower[i], lower[next], upper[next], lower[i], upper[next], upper[i]]:
+			surface.add_vertex(vertex)
+	surface.generate_normals()
+	var panel := MeshInstance3D.new()
+	panel.mesh = surface.commit()
+	var material := StandardMaterial3D.new()
+	material.albedo_color = color
+	material.roughness = 0.72
+	panel.material_override = material
+	parent.add_child(panel)
+	panel.position = pos
+	# Both the solver and the rendered panel use the same beveled outline.
+	var collider := CollisionShape3D.new()
+	var shape := ConvexPolygonShape3D.new()
+	shape.points = lower + upper
+	collider.shape = shape
+	parent.add_child(collider)
+	collider.position = pos
+
+func ship_light(parent: Node3D, pos: Vector3, size: Vector3, color: Color) -> void:
+	var lamp := block(parent, pos, size, color)
+	(lamp.material_override as StandardMaterial3D).shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+
+func ship_collider(body: PhysicsBody3D, pos: Vector3, size: Vector3) -> CollisionShape3D:
+	var collider := CollisionShape3D.new()
+	var shape := BoxShape3D.new()
+	shape.size = size
+	collider.shape = shape
+	collider.position = pos
+	body.add_child(collider)
+	return collider
+
+func build_patrol_frigate(body: PhysicsBody3D, platform: Dictionary) -> void:
+	var length := float(platform.length)
+	var beam := float(platform.beam)
+	var outline := PackedVector2Array(Catalog.PATROL_OUTLINE)
+	var armor := Color("#6a8195")
+	var pale_armor := Color("#b7c6ca")
+	var dark := Color("#26384a")
+	var stripe := Color("#61b6af")
+	hull_plate(body, outline, Vector3(beam, 2.8, length), Vector3(0, -0.5, 0), dark, 0.94)
+	hull_plate(body, outline, Vector3(beam * 0.92, 0.92, length * 0.96), Vector3(0, 1.0, -0.15), armor, 0.94)
+	hull_plate(body, outline, Vector3(beam * 0.37, 1.2, length * 0.58),
+		Vector3(0, 1.55, -length * 0.03), Color("#4b657a"), 0.87)
+	hull_plate(body, outline, Vector3(beam * 0.33, 1.95, length * 0.16),
+		Vector3(0, 2.0, -length * 0.27), pale_armor, 0.74)
+	block(body, Vector3(0, 2.79, -length * 0.294), Vector3(beam * 0.24, 0.42, 2.0), Color("#173a52"))
+	for window in [-1, 0, 1]:
+		ship_light(body, Vector3(window * 1.03, 3.02, -length * 0.30), Vector3(0.69, 0.10, 0.63), Color("#86cde9"))
+	for side in [-1, 1]:
+		var armor_rail := Vector3(side * beam * 0.366, 1.50, length * 0.03)
+		hull_plate(body, outline, Vector3(beam * 0.18, 0.76, length * 0.58), armor_rail, pale_armor, 0.82)
+		block(body, armor_rail + Vector3(0, 0.38, -length * 0.095), Vector3(beam * 0.13, 0.19, 3.0), stripe)
+		var radiator := Vector3(side * beam * 0.225, 1.48, length * 0.43)
+		block(body, radiator, Vector3(beam * 0.28, 0.45, length * 0.11), dark)
+		for fin in [-1, 0, 1]:
+			block(body, radiator + Vector3(fin * 1.18, 0.33, 0.1), Vector3(0.38, 0.28, 3.7), armor)
+		var nav_color := Color("#ef8580") if side < 0 else Color("#81dec0")
+		ship_light(body, Vector3(side * beam * 0.45, 0.92, length * 0.04), Vector3(0.60, 0.23, 1.09), nav_color)
+		ship_light(body, Vector3(side * beam * 0.20, 1.29, -length * 0.422),
+			Vector3(0.48, 0.10, 1.64), Color("#cadfeb"))
+	for panel_index in range(3):
+		var z := 0.6 + panel_index * 3.0
+		block(body, Vector3(0, 2.23, z), Vector3(4.0, 0.23, 2.6), dark)
+		block(body, Vector3(0, 2.38, z - 0.5), Vector3(2.8, 0.08, 0.31), armor)
+	for mount: Vector4 in Catalog.weapon_mounts(platform.id):
+		var socket := Vector3(mount.x * beam, 1.66, mount.y * length)
+		block(body, socket, Vector3(3.1, 0.54, 2.9), dark)
+		ship_light(body, socket + Vector3(-1.25, 0.29, 0), Vector3(0.19, 0.08, 1.17), stripe)
+	for nozzle in Catalog.patrol_nozzles(length, beam):
+		build_patrol_nozzle(body, nozzle)
+
+func build_patrol_nozzle(body: Node3D, nozzle: Dictionary) -> void:
+	var at: Vector3 = nozzle.at
+	var direction: Vector3 = nozzle.direction
+	var radius: float = nozzle.radius
+	for rim in [false, true]:
+		var tube := CylinderMesh.new()
+		tube.top_radius = radius * (0.78 if rim else 1.16)
+		tube.bottom_radius = radius * (0.84 if rim else 1.0)
+		tube.height = 0.26 if rim else radius * 1.04
+		tube.radial_segments = 12
+		var material := StandardMaterial3D.new()
+		material.albedo_color = Color("#58bcda") if rim else Color("#263a4d")
+		material.metallic = 0.1 if rim else 0.65
+		if rim:
+			material.emission_enabled = true
+			material.emission = Color("#11526d")
+		tube.material = material
+		var part := MeshInstance3D.new()
+		part.mesh = tube
+		body.add_child(part)
+		part.position = at - direction * (0.05 if rim else tube.height * 0.5)
+		part.quaternion = Quaternion(Vector3.UP, direction)
+
+func build_ship_visual(body: PhysicsBody3D, platform: Dictionary, hostile := false) -> void:
+	if platform.id == Catalog.PLAYER_FRIGATE:
+		build_patrol_frigate(body, platform)
+		return
+	var length_m := float(platform.length)
+	var beam_m := float(platform.beam)
+	var height := 0.65 * sqrt(length_m / 2.8)
+	var accent := Color("#de785a") if hostile else Color("#4dcde0")
+	var plating := Color("#b2b1ad") if hostile else Color("#b5c8d1")
+	var dark := Color("#293743")
+	var glass := Color("#163b52")
+	var bow := PackedVector2Array(Catalog.BOW_OUTLINE)
+	var footprint := Catalog.hull_footprint(platform.role, length_m, beam_m)
+	var swept_wing := PackedVector2Array([Vector2(-0.24, -0.5), Vector2(0.24, -0.5),
+		Vector2(0.5, 0.25), Vector2(0.45, 0.5), Vector2(-0.45, 0.5), Vector2(-0.5, 0.25)])
+	var fighter: bool = platform.role == "fighter"
+	if fighter:
+		var wing_length := 0.63
+		match platform.id:
+			"light_fighter":
+				wing_length = 0.46
+			"heavy_fighter":
+				wing_length = 0.76
+		hull_plate(body, swept_wing, Vector3(beam_m, height * 0.42, length_m * wing_length),
+			Vector3(0, -height * 0.05, length_m * 0.10), dark, 0.93)
+		hull_plate(body, bow, Vector3(footprint.x, height, footprint.y), Vector3.ZERO, plating)
+		hull_plate(body, bow, Vector3(beam_m * 0.29, height * 0.54, length_m * 0.35),
+			Vector3(0, height * 0.48, -length_m * 0.19), glass, 0.8)
+		ship_light(body, Vector3(0, height * 0.76, -length_m * 0.21),
+			Vector3(beam_m * 0.16, height * 0.03, length_m * 0.085), Color("#8ae4ff"))
+	else:
+		hull_plate(body, bow, Vector3(footprint.x, height, footprint.y), Vector3.ZERO, dark, 0.93)
+		hull_plate(body, bow, Vector3(beam_m * 0.65, height * 1.14, length_m * 0.22),
+			Vector3(0, height * 0.18, -length_m * 0.38), plating)
+		block(body, Vector3(0, height * 0.75, -length_m * 0.365),
+			Vector3(beam_m * 0.38, height * 0.24, length_m * 0.08), glass)
+		for window in [-1, 0, 1]:
+			ship_light(body, Vector3(window * beam_m * 0.105, height * 0.88, -length_m * 0.381),
+				Vector3(beam_m * 0.065, height * 0.03, length_m * 0.027), Color("#a7eaff"))
+		block(body, Vector3(0, height * 0.49, length_m * 0.05),
+			Vector3(beam_m * 0.13, height * 0.24, length_m * 0.51), plating)
+
+	if platform.role == "frigate":
+		hull_plate(body, bow, Vector3(beam_m * 0.92, height * 1.16, length_m * 0.68),
+			Vector3(0, 0, length_m * 0.04), plating, 0.88)
+		for side in [-1, 1]:
+			var shoulder := Vector3(side * beam_m * 0.34, height * 0.43, length_m * 0.05)
+			hull_plate(body, bow, Vector3(beam_m * 0.17, height * 0.45, length_m * 0.45), shoulder, dark)
+			ship_light(body, shoulder + Vector3(0, height * 0.25, length_m * 0.07),
+				Vector3(beam_m * 0.034, height * 0.05, length_m * 0.23), accent)
+
+	for side in [-1, 1]:
+		var engine_pos := Vector3(side * beam_m * 0.28, 0, length_m * 0.34)
+		hull_plate(body, bow, Vector3(beam_m * 0.24, height * 0.76, length_m * 0.28), engine_pos, plating)
+		var nozzle := Vector3(engine_pos.x, height * 0.14, length_m * 0.472)
+		var nozzle_size := Vector3(beam_m * 0.22, height * 0.58, length_m * 0.055)
+		block(body, nozzle, nozzle_size, dark)
+		ship_collider(body, nozzle, nozzle_size)
+		ship_light(body, nozzle + Vector3(0, height * 0.296, length_m * 0.012),
+			Vector3(beam_m * 0.14, height * 0.06, length_m * 0.038), Color("#66ddff"))
+		var stripe := Vector3(side * beam_m * 0.38, height * 0.22, length_m * 0.22)
+		block(body, stripe, Vector3(beam_m * 0.13, height * 0.17, length_m * 0.24), accent)
+		var nav_color := Color("#ff806d") if side < 0 else Color("#75ffbc")
+		ship_light(body, stripe + Vector3(side * beam_m * 0.027, height * 0.096, 0),
+			Vector3(beam_m * 0.057, height * 0.055, length_m * 0.052), nav_color)
+
+	var cargo_dimensions := Catalog.cargo_size(beam_m, length_m)
+	var cargo_length := cargo_dimensions.y
+	for module in platform.modules:
+		var at := Vector3(module.pos.x, 0, -module.pos.y)
+		match module.kind:
+			Catalog.Kind.CARGO:
+				var pallet := Vector3(cargo_dimensions.x, height * 0.8, cargo_length)
+				var pallet_center := at + Vector3.UP * height * 0.18
+				ship_collider(body, pallet_center, pallet)
+				var cargo_color := accent if module.get("loaded", false) else Color("#526574")
+				block(body, pallet_center, pallet, cargo_color)
+				for strap in [-1, 1]:
+					block(body, at + Vector3(0, height * 0.6, cargo_length * 0.3 * strap),
+						Vector3(pallet.x * 1.04, height * 0.065, cargo_length * 0.1), plating)
+			Catalog.Kind.RCS:
+				var mount_x := clampf(at.x, -beam_m * 0.19, beam_m * 0.19)
+				block(body, Vector3(mount_x, height * 0.48, at.z),
+					Vector3(beam_m * 0.08, height * 0.16, length_m * 0.065), dark)
+			Catalog.Kind.ARMOR:
+				hull_plate(body, bow, Vector3(beam_m * 0.23, height * 0.34, length_m * 0.39),
+					at + Vector3.UP * height * 0.3, Color.SLATE_GRAY)
 
 func build_recovery_objects() -> void:
 	cargo = Node3D.new()
@@ -373,6 +666,10 @@ func update_recovery(dt: float) -> void:
 func screen_motion(motion: Vector3) -> Vector2:
 	return Vector2(motion.dot(camera.basis.x), -motion.dot(camera.basis.y))
 
+var sky_material: ShaderMaterial
+var space_dust := preload("res://space_dust.gd").new()
+var hull_flow := preload("res://hull_flow.gd").new()
+
 func build_space_background() -> void:
 	var environment := WorldEnvironment.new()
 	environment.environment = Environment.new()
@@ -388,35 +685,189 @@ func build_space_background() -> void:
 	add_child(background)
 	var sky := ColorRect.new()
 	sky.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	space_material.shader = preload("res://space_background.gdshader")
-	sky.material = space_material
+	sky_material = ShaderMaterial.new()
+	sky_material.shader = preload("res://space_background.gdshader")
+	sky.material = sky_material
 	background.add_child(sky)
 	sky.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(space_dust)
+	add_child(hull_flow)
 
-func update_camera() -> void:
-	camera.position = ship.position + Vector3(0, 33, 19)
-	camera.look_at(ship.position, Vector3.UP)
-	var travel := ship.position - START
-	var screen_offset := Vector2(travel.dot(camera.basis.x), -travel.dot(camera.basis.y))
-	space_material.set_shader_parameter("flight_offset", screen_offset)
+func pointer_in_view() -> bool:
+	return mouse_flight and get_window().has_focus() and get_viewport().get_visible_rect().has_point(get_viewport().get_mouse_position())
+
+func flight_plane_point(pixel: Vector2) -> Vector3:
+	var origin := camera.project_ray_origin(pixel)
+	var ray := camera.project_ray_normal(pixel)
+	return origin + ray * ((ship.position.y - origin.y) / ray.y)
+
+func camera_offset() -> Vector3:
+	return Vector3(0, 33, 19) * zoom
+
+func camera_look_ahead() -> Vector3:
+	var center := get_viewport().get_visible_rect().get_center()
+	return (flight_plane_point(get_viewport().get_mouse_position()) - flight_plane_point(center)) * POINTER_LOOK_AHEAD
+
+func update_camera(dt := 0.0) -> void:
+	if dt == 0.0:
+		camera_lead = Vector3.ZERO
+	else:
+		var desired := Vector3.ZERO
+		if pointer_in_view():
+			desired = camera_look_ahead()
+		camera_lead = camera_lead.lerp(desired, 1.0 - exp(-CAMERA_RESPONSE * dt))
+	var focus := ship.position + camera_lead
+	camera.position = focus + camera_offset()
+	camera.look_at(focus, Vector3.UP)
+	# Dust only reads at flight zoom; the sector overview hides it.
+	space_dust.visible = camera.size < 2500.0
+	hull_flow.visible = space_dust.visible
+	if space_dust.visible:
+		var glow := dust_glow(velocity.length())
+		space_dust.refresh(focus, camera.size, velocity, ship.position, glow)
+		hull_flow.refresh(velocity, ship, String(hull.role), beam_m, length_m, camera.size, glow)
+	if sky_material:
+		# Slow parallax: one screen height of near nebula per ~25 km flown.
+		sky_material.set_shader_parameter("drift", Vector2(fmod(focus.x, 2.0e6), fmod(focus.z, 2.0e6)) / 1000.0)
+
+# Dust brightness (0-1) for a speed: grows with speed up to the hull's top speed.
+func dust_glow(speed: float) -> float:
+	return clampf(speed / maxf(max_speed_mps, 1.0), 0.0, 1.0)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.physical_keycode == KEY_R:
 			restart()
-		elif event.physical_keycode == KEY_SPACE:
+		elif event.physical_keycode == KEY_F or (not mouse_flight and event.physical_keycode == KEY_SPACE):
 			fire()
-		elif event.physical_keycode == KEY_L:
-			switch_level()
+		elif event.physical_keycode == KEY_Q:
+			cycle_target()
+		elif event.physical_keycode == KEY_L or event.physical_keycode == KEY_ESCAPE:
+			open_scene_select()
+
+# --- Turret and target lock (same in every level). ---
+
+# Lockable contacts, in Q cycling order; levels with opponents override this.
+func targets() -> Array[Node3D]:
+	return []
+
+func target_name(_target: Node3D) -> String:
+	return ""
+
+func combat_active() -> bool:
+	return true
+
+func target_hint() -> String:
+	return "Ziel: %s  ·  Q Zielwechsel  ·  M1 / F Dauerfeuer" % ("keins" if locked == null else target_name(locked))
+
+func cycle_target() -> void:
+	var contacts := targets()
+	if contacts.is_empty() or not combat_active():
+		return
+	locked = contacts[(contacts.find(locked) + 1) % contacts.size()]
+	ring.queue_redraw()
+
+func build_weapon_mounts(body: PhysicsBody3D, platform: Dictionary) -> Array[Node3D]:
+	var height := 0.65 * sqrt(float(platform.length) / 2.8)
+	var result: Array[Node3D] = []
+	for mount: Vector4 in Catalog.weapon_mounts(platform.id):
+		var turret := Node3D.new()
+		body.add_child(turret)
+		var beam: float = platform.beam
+		var size := sqrt(beam / 2.5)
+		var barrel_length := maxf(0.85, beam * (0.17 if mount.w == 0 else 0.23))
+		var deck := 2.15 if platform.id == Catalog.PLAYER_FRIGATE else height * 0.63
+		turret.position = Vector3(mount.x * beam, deck, mount.y * float(platform.length))
+		turret.rotation.y = deg_to_rad(mount.z)
+		turret.set_meta("center", turret.rotation.y)
+		turret.set_meta("arc", deg_to_rad(mount.w))
+		turret.set_meta("muzzle", barrel_length)
+		block(turret, Vector3.ZERO, Vector3(0.58, 0.34, 0.6) * size, Color("#60717a"))
+		var barrel_center := Vector3.FORWARD * barrel_length * 0.5
+		var barrel_size := Vector3(barrel_length * 0.19, height * 0.18, barrel_length)
+		block(turret, barrel_center, barrel_size, Color("#e6bc7e"))
+		var collider := ship_collider(body, Vector3.ZERO, barrel_size)
+		turret.set_meta("barrel_collider", collider)
+		turret.set_meta("barrel_center", barrel_center)
+		sync_barrel_collider(turret)
+		result.append(turret)
+	return result
+
+func sync_barrel_collider(turret: Node3D) -> void:
+	var collider: CollisionShape3D = turret.get_meta("barrel_collider")
+	var center: Vector3 = turret.get_meta("barrel_center")
+	collider.transform = turret.transform.translated_local(center)
+
+func update_turrets(dt: float) -> void:
+	ring.visible = combat_active()
+	ring.queue_redraw()
+	fire_cooldown = maxf(0, fire_cooldown - dt)
+	if not ring.visible or standby or needs_calibration:
+		return
+	if locked != null and not targets().has(locked):
+		locked = null
+	for turret in turrets:
+		var center: float = turret.get_meta("center")
+		# Without a lock the guns point forward.
+		var bearing := 0.0
+		if locked != null:
+			var delta_local := ship.to_local(locked.global_position) - turret.position
+			bearing = atan2(-delta_local.x, -delta_local.z)
+		# Work relative to the arc center so a turret never swings through its dead sector.
+		var arc: float = turret.get_meta("arc")
+		var desired := clampf(angle_difference(center, bearing), -arc, arc)
+		var current := angle_difference(center, turret.rotation.y)
+		turret.rotation.y = center + move_toward(current, desired, TRAVERSE_SPEED * dt)
+		sync_barrel_collider(turret)
+	if trigger_held():
+		fire()
+
+func trigger_held() -> bool:
+	return controls.trigger_held() or (not mouse_flight and (Input.is_physical_key_pressed(KEY_F) or Input.is_physical_key_pressed(KEY_SPACE)))
+
+func turret_ring_direction(yaw: float) -> Vector2:
+	var direction := ship.basis * Vector3.FORWARD.rotated(Vector3.UP, yaw)
+	return screen_motion(direction).normalized()
+
+func draw_ring() -> void:
+	var center := camera.unproject_position(ship.position)
+	var radius := minf(ring.size.x, ring.size.y) * 0.18
+	ring.draw_arc(center, radius, 0, TAU, 96, Color(0.65, 0.83, 0.88, 0.35), 1.0, true)
+	for turret in turrets:
+		var barrel := turret_ring_direction(turret.rotation.y)
+		ring.draw_line(center + barrel * (radius - 10), center + barrel * radius, Color.WHITE, 2.0, true)
+	for contact in targets():
+		var pixel := camera.unproject_position(contact.position)
+		var direction := screen_motion(contact.position - Vector3(ship.position.x, contact.position.y, ship.position.z)).normalized()
+		if direction.is_zero_approx():
+			continue
+		var point := center + direction * radius
+		var color := Color.GOLD if contact == locked else Color.SALMON
+		ring.draw_colored_polygon(PackedVector2Array([point + direction * 7, point - direction * 4 + direction.orthogonal() * 4, point - direction * 4 - direction.orthogonal() * 4]), color)
+		if contact == locked:
+			ring.draw_arc(point, 10, 0, TAU, 24, color, 1.5, true)
+			ring.draw_rect(Rect2(pixel - Vector2(12, 12), Vector2(24, 24)), color, false, 1.5)
 
 func fire() -> void:
-	var shot := block(self, ship.position - ship.basis.z * 2, Vector3(0.25, 0.25, 1.4), Color.GOLD)
-	shot.basis = ship.basis
-	shots[shot] = 0.9
+	if fire_cooldown > 0 or not combat_active() or standby or needs_calibration:
+		return
+	fire_cooldown = FIRE_INTERVAL
+	for turret in turrets:
+		launch(turret, turret.get_meta("muzzle"), false)
+
+func launch(source: Node3D, muzzle: float, hostile: bool) -> void:
+	var direction := -source.global_basis.z.normalized()
+	var color := Color.ORANGE_RED if hostile else Color.GOLD
+	var shot := block(self, source.global_position + direction * muzzle, Vector3(0.16, 0.16, 0.7) * zoom, color)
+	shot.position.y = ship.position.y
+	shot.global_basis = source.global_basis.orthonormalized()
+	if hostile:
+		shot.add_to_group("enemy_shots")
+	shots[shot] = SHOT_LIFETIME
 
 func update_shots(dt: float) -> void:
 	for shot: MeshInstance3D in shots.keys():
-		shot.position -= shot.basis.z * 65 * dt
+		shot.position -= shot.basis.z * SHOT_SPEED * zoom * dt
 		shots[shot] -= dt
 		if shots[shot] <= 0:
 			shots.erase(shot)
@@ -435,9 +886,11 @@ func calibrate_tilt(_automatic := false) -> void:
 func pitch_angle(direction: Vector3) -> float:
 	return atan2(-direction.y, -direction.z)
 
-func tilt_axis(angle: float) -> float:
+func tilt_axis(angle: float, full_positive: float, full_negative: float) -> float:
 	var degrees := rad_to_deg(absf(angle))
-	var response := clampf(inverse_lerp(TILT_DEADZONE_DEGREES, FULL_THRUST_TILT_DEGREES, degrees), 0, 1)
+	var full := full_positive if angle >= 0 else full_negative
+	var deadzone: float = Session.tilt.deadzone
+	var response := clampf(inverse_lerp(deadzone, maxf(full, deadzone + 1), degrees), 0, 1)
 	return signf(angle) * pow(response, 1.7)
 
 func update_steering(dt: float, gravity: Vector3) -> void:
@@ -467,28 +920,49 @@ func update_steering(dt: float, gravity: Vector3) -> void:
 	var offset := roll_angle(direction) - neutral_tilt
 	var blend := 1 - exp(-16 * dt)
 	var pitch := wrapf(neutral_pitch - pitch_angle(direction), -PI, PI)
-	tilt_input = tilt_input.lerp(Vector2(tilt_axis(offset), tilt_axis(pitch)).limit_length(), blend)
+	var side: float = Session.tilt.tilt_side
+	tilt_input = tilt_input.lerp(Vector2(tilt_axis(offset, side, side),
+		tilt_axis(pitch, Session.tilt.tilt_forward, Session.tilt.tilt_back)).limit_length(), blend)
 	tilt_degrees = Vector2(rad_to_deg(offset), rad_to_deg(pitch))
 
 # True while the phone rests flat: tilt input is zeroed and the ship holds position.
 func update_standby(dt: float, direction: Vector3) -> bool:
 	if standby:
+		standby_time += dt
 		if direction.angle_to(still_reference) > deg_to_rad(STANDBY_EXIT_DEGREES):
-			# Picked up again: re-zero in the new hand pose before thrusting.
-			log_event("standby off")
+			log_event("standby off after=%.1f" % standby_time)
+			if standby_time < STANDBY_SHORT:
+				standby = false
+				still_time = 0
+				return false
+			# Picked up again: guide into the home pose before thrusting.
 			calibrate_tilt(true)
 		return true
 	var flat := absf(direction.z) > cos(deg_to_rad(FLAT_ENTER_DEGREES))
-	if not flat or still_time == 0 or direction.angle_to(still_reference) > deg_to_rad(STILL_DEGREES):
+	var gyro := Input.get_gyroscope()
+	gyro_seen = gyro_seen or not gyro.is_zero_approx()
+	var quiet := gyro.length() < GYRO_QUIET if gyro_seen else direction.angle_to(still_reference) <= deg_to_rad(STILL_DEGREES)
+	if not flat or still_time == 0 or not quiet:
 		still_reference = direction
 		still_time = dt if flat else 0.0
 		return false
 	still_time += dt
-	if still_time < STANDBY_DELAY:
+	if still_time < (GYRO_DELAY if gyro_seen else STANDBY_DELAY):
 		return false
 	standby = true
+	standby_time = 0
 	tilt_input = Vector2.ZERO
-	log_event("standby on")
+	# Laying the phone down tilts it through "forward": take that push back.
+	var lookback := ceili((still_time + PUT_DOWN_SECONDS) / dt)
+	if velocity_history.size() > 0:
+		var index := maxi(0, velocity_history.size() - lookback)
+		var before := velocity_history[index]
+		if before.length() < velocity.length():
+			velocity = before
+			ship.position = position_history[index]
+		velocity_history.clear()
+		position_history.clear()
+	log_event("standby on gyro=%d" % int(gyro_seen))
 	return true
 
 func log_event(text: String) -> void:
@@ -503,30 +977,45 @@ func log_frame(dt: float, translation: Vector2, braking: bool) -> void:
 		return
 	log_timer = 0
 	var nozzles := nozzle_commands(screen_force(translation))
-	print("SDLOG t=%.2f x=%.2f z=%.2f vx=%.2f vz=%.2f head=%.1f yaw=%.1f tx=%.2f ty=%.2f roll=%.1f pitch=%.1f load=%.2f full=%d brake=%d standby=%d cal=%d" % [
+	print("SDLOG t=%.2f x=%.2f z=%.2f vx=%.2f vz=%.2f head=%.1f yaw=%.1f tx=%.2f ty=%.2f roll=%.1f pitch=%.1f load=%.2f full=%d brake=%d standby=%d cal=%d gyro=%.3f" % [
 		elapsed, ship.position.x, ship.position.z, velocity.x, velocity.z,
 		rad_to_deg(ship.rotation.y), rad_to_deg(yaw_rate), translation.x, translation.y,
 		tilt_degrees.x, tilt_degrees.y, maxf(absf(nozzles.x), absf(nozzles.y)),
-		int(full_turn), int(braking), int(standby), int(needs_calibration)])
+		int(full_turn), int(braking), int(standby), int(needs_calibration), Input.get_gyroscope().length()])
 
 func roll_angle(direction: Vector3) -> float:
 	# A shallow pitch makes screen-plane roll noisy. Limit gain near flat.
 	return atan2(direction.x, maxf(absf(direction.y), 0.45))
+
+func brake_requested() -> bool:
+	return false
 
 func _physics_process(dt: float) -> void:
 	var left := Input.is_physical_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT)
 	var right := Input.is_physical_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT)
 	var accelerate := Input.is_physical_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP)
 	var reverse := Input.is_physical_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN)
+	velocity_history.append(velocity)
+	position_history.append(ship.position)
+	if velocity_history.size() > HISTORY_SIZE:
+		velocity_history.pop_front()
+		position_history.pop_front()
 	update_steering(dt, Input.get_gravity())
 	update_shots(dt)
 	var stick := controls.thrust_input()
 	var keys := Vector2(int(right) - int(left), int(accelerate) - int(reverse))
-	var translation := (tilt_input + keys).limit_length()
-	# Only standby holds position; there is no manual brake.
-	var braking := standby
-	var turn_limit := deg_to_rad(MAX_TURN_RATE_DEGREES)
-	if stick.length_squared() > 0.18 * 0.18:
+	var translation := keys if mouse_flight else (tilt_input + keys).limit_length()
+	var braking := standby or brake_requested()
+	var turn_limit := deg_to_rad(max_turn_deg)
+	if mouse_flight:
+		full_turn = false
+		target_heading = ship.rotation.y
+		if pointer_in_view():
+			var pixel := get_viewport().get_mouse_position()
+			if pixel.distance_squared_to(camera.unproject_position(ship.position)) > 16.0:
+				var aim := flight_plane_point(pixel) - ship.position
+				target_heading = atan2(-aim.x, -aim.z)
+	elif stick.length_squared() > 0.18 * 0.18:
 		target_heading = atan2(-stick.x, stick.y)
 		full_turn = false
 	elif not braking and not translation.is_zero_approx():
@@ -554,39 +1043,49 @@ func _physics_process(dt: float) -> void:
 	if full_turn and absf(angle_difference(ship.rotation.y, target_heading)) < deg_to_rad(1.0):
 		full_turn = false
 
-	advance_flight(dt, translation, braking, turn_limit)
+	var applied_force := advance_flight(dt, translation, braking, turn_limit)
 	log_frame(dt, translation, braking)
 	var thrust_indicator := Vector2.ZERO if braking else translation
-	controls.show_thrust(thrust_indicator.limit_length())
-	controls.show_drift(screen_motion(velocity))
+	if mouse_flight:
+		var projected := screen_motion(applied_force / thrust_n)
+		thrust_indicator = Vector2(projected.x, -projected.y)
+	controls.show_thrust(thrust_indicator.limit_length(), camera.unproject_position(ship.position))
+	# Mouse flight reads motion from the passing dust instead of a drift arrow.
+	controls.show_drift(Vector2.ZERO if mouse_flight else screen_motion(velocity))
 
 	var pull := gravity_at(ship.position)
 	velocity += pull * dt
 	velocity *= exp(-passive_damping * dt)
-	velocity = velocity.limit_length(max_speed_mps)
+	velocity = velocity.limit_length(flight_speed_limit())
 	# Settle tiny leftover drift, but never fight a gravity well.
-	if velocity.length() < REST_SPEED and translation.is_zero_approx() and pull.length() < 0.01:
+	if (passive_damping > 0 or braking) and velocity.length() < REST_SPEED and translation.is_zero_approx() and pull.length() < 0.01:
 		velocity = Vector3.ZERO
-	ship.velocity = velocity
-	var impact_speed := velocity.length()
-	ship.move_and_slide()
-	var colliding := ship.get_slide_collision_count() > 0
-	if colliding and not was_colliding:
-		log_event("collision speed=%.2f x=%.2f z=%.2f" % [impact_speed, ship.position.x, ship.position.z])
-	was_colliding = colliding
-	for i in range(ship.get_slide_collision_count()):
-		var normal := ship.get_slide_collision(i).get_normal()
-		if velocity.dot(normal) < 0:
-			velocity = velocity.slide(normal)
+	move_player(dt)
 	velocity.y = 0
 	elapsed += dt
-	update_camera()
+	update_camera(dt)
 	update_level(dt)
+	update_turrets(dt)
 	if standby:
 		status.text = "Standby  ·  Handy liegt flach, Schiff hält Position"
 	elif needs_calibration:
 		status.text = "Warte auf den Lagesensor …" if sensor_wait >= 1 else "Grundhaltung einnehmen"
 	update_calibration_overlay()
+
+func move_player(_dt: float) -> void:
+	ship.velocity = velocity
+	var impact_speed := velocity.length()
+	ship.move_and_slide()
+	log_player_collision(ship.get_slide_collision_count() > 0, impact_speed)
+	for i in range(ship.get_slide_collision_count()):
+		var normal := ship.get_slide_collision(i).get_normal()
+		if velocity.dot(normal) < 0:
+			velocity = velocity.slide(normal)
+
+func log_player_collision(colliding: bool, impact_speed: float) -> void:
+	if colliding and not was_colliding:
+		log_event("collision speed=%.2f x=%.2f z=%.2f" % [impact_speed, ship.position.x, ship.position.z])
+	was_colliding = colliding
 
 func update_calibration_overlay() -> void:
 	if standby:
@@ -614,15 +1113,31 @@ func gravity_at(point: Vector3) -> Vector3:
 func screen_force(translation: Vector2) -> Vector3:
 	return Vector3(translation.x, 0, -translation.y) * thrust_n
 
-func advance_flight(dt: float, translation: Vector2, braking := false, turn_limit := deg_to_rad(MAX_TURN_RATE_DEGREES)) -> void:
-	# Uniform rectangular hull, with an opposing thruster pair at the wing tips.
+func flight_speed_limit() -> float:
+	return max_speed_mps
+
+func thrust_is_ship_relative() -> bool:
+	return mouse_flight
+
+func powered_speed_limit(boost: float) -> float:
+	return lerpf(cruise_speed_mps, max_speed_mps, boost)
+
+func afterburner_power(_dt: float, _braking: bool) -> float:
+	return 0.0
+
+func assisted_translation(translation: Vector2, _dt: float) -> Vector2:
+	return translation
+
+func advance_flight(dt: float, translation: Vector2, braking := false, turn_limit := deg_to_rad(max_turn_deg)) -> Vector3:
+	# Inertia from hull + modules; carried cargo scales it up.
 	var flight_mass := mass_kg + extra_mass()
-	var inertia := flight_mass * (length_m * length_m + beam_m * beam_m) / 12.0
-	var angular_accel := 2.2 * turning_thruster_n * beam_m / inertia
+	var inertia := hull_inertia * flight_mass / mass_kg
+	var angular_accel := hull_torque / inertia
 	var remaining := angle_difference(ship.rotation.y, target_heading)
 	# Start counter-steering early enough to settle on the selected heading.
 	var stopping_rate := sqrt(2.0 * angular_accel * absf(remaining))
 	var desired_rate := signf(remaining) * minf(turn_limit, stopping_rate)
+	var previous_yaw_rate := yaw_rate
 	yaw_rate = move_toward(yaw_rate, desired_rate, angular_accel * dt)
 	var step := yaw_rate * dt
 	if signf(step) == signf(remaining) and absf(step) >= absf(remaining):
@@ -634,22 +1149,42 @@ func advance_flight(dt: float, translation: Vector2, braking := false, turn_limi
 	if braking:
 		# Request only enough counterthrust to reach zero, including this tick's gravity.
 		var stop_force := -(velocity / dt + gravity_at(ship.position)) * flight_mass
-		var nozzles := nozzle_commands(stop_force)
+		var nozzles := nozzle_commands(stop_force / brake_thrust_multiplier)
 		translation = nozzles / maxf(1.0, maxf(absf(nozzles.x), absf(nozzles.y)))
-	elif not translation.is_zero_approx():
+	elif not thrust_is_ship_relative() and not translation.is_zero_approx():
 		# Deliver the requested force with the thrusters as they point now, capped per nozzle.
 		var nozzles := nozzle_commands(screen_force(translation))
 		translation = nozzles / maxf(1.0, maxf(absf(nozzles.x), absf(nozzles.y)))
+	var boost := afterburner_power(dt, braking)
+	if boost > 0.0:
+		translation.y = lerpf(translation.y, 3.0, boost)
+	elif not braking:
+		translation = assisted_translation(translation, dt)
+	var nozzle_power: Array[float]
+	if hull.id == Catalog.PLAYER_FRIGATE:
+		var yaw_command := clampf((yaw_rate - previous_yaw_rate) / maxf(0.001, angular_accel * dt), -1.0, 1.0)
+		# The opposite fore and aft jets share their output with lateral translation.
+		var lateral := translation.x * (1.0 - absf(yaw_command))
+		var fore := lateral - yaw_command
+		var aft := lateral + yaw_command
+		translation.x = lateral
+		nozzle_power = [translation.y, -translation.y, -translation.y, fore, -fore, aft, -aft]
+	else:
+		nozzle_power = [translation.y, -translation.y, translation.x, -translation.x]
 	var longitudinal_force := thrust_n if translation.y >= 0 else reverse_force_n
 	var force := ship.basis.x * translation.x * lateral_force_n - ship.basis.z * translation.y * longitudinal_force
-	velocity = (velocity + force * dt / flight_mass).limit_length(maxf(cruise_speed_mps, velocity.length()))
+	if braking:
+		force *= brake_thrust_multiplier
+	var powered_speed := powered_speed_limit(boost)
+	velocity = (velocity + force * dt / flight_mass).limit_length(maxf(powered_speed, velocity.length()))
 
-	var nozzle_power := [translation.y, -translation.y, translation.x, -translation.x]
 	for index in range(exhaust.size()):
 		var power: float = nozzle_power[index]
 		var plume := exhaust[index]
 		plume.visible = power > 0.01
 		plume.scale.y = maxf(0.01, power)
+
+	return force
 
 func nozzle_commands(world_force: Vector3) -> Vector2:
 	var local := ship.basis.inverse() * world_force

@@ -5,8 +5,11 @@ signal primary_action
 const ACTIONS := [&"thrust_left", &"thrust_right", &"thrust_forward", &"thrust_reverse"]
 var stick: VirtualJoystick
 var fire_finger := -1
+# Held mouse buttons that keep the guns firing.
+var fire_buttons: Dictionary[int, bool] = {}
 var drift := Vector2.ZERO
 var thrust_arrow := Vector2.ZERO
+var thrust_origin := Vector2.ZERO
 var fire_position := Vector2.ZERO
 
 func _ready() -> void:
@@ -32,27 +35,46 @@ func clear() -> void:
 	stick.action_up = ACTIONS[2]
 	stick.action_down = ACTIONS[3]
 	add_child(stick)
-	stick.set_anchors_and_offsets_preset(Control.PRESET_RIGHT_WIDE)
-	stick.anchor_left = 0.5
-	stick.offset_left = 0
+	stick.set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE)
+	stick.anchor_right = 0.5
+	stick.offset_right = 0
 	fire_finger = -1
+	fire_buttons.clear()
 	queue_redraw()
+
+var firing_enabled := true
+
+func set_firing_enabled(enabled: bool) -> void:
+	firing_enabled = enabled
+	if not enabled:
+		fire_buttons.clear()
+		fire_finger = -1
+		queue_redraw()
+
+func trigger_held() -> bool:
+	return firing_enabled and (fire_finger >= 0 or not fire_buttons.is_empty())
 
 func thrust_input() -> Vector2:
 	return Vector2(Input.get_axis(ACTIONS[0], ACTIONS[1]), Input.get_axis(ACTIONS[3], ACTIONS[2]))
 
 func _input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_XBUTTON1 and event.pressed:
-		primary_action.emit()
-		get_viewport().set_input_as_handled()
+	if event is InputEventMouseButton:
+		# Read here, ahead of the GUI: the joystick area would swallow the click.
+		# Mouse events emulated from touches must not fire: the left thumb steers.
+		if not event.pressed:
+			fire_buttons.erase(event.button_index)
+		elif firing_enabled and event.device != InputEvent.DEVICE_ID_EMULATION and event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_XBUTTON1] \
+				and not get_viewport().gui_get_hovered_control() is BaseButton:
+			fire_buttons[event.button_index] = true
+			primary_action.emit()
 	elif event is InputEventScreenTouch:
 		if not event.pressed and event.index == fire_finger:
 			fire_finger = -1
 			queue_redraw()
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventScreenTouch and event.pressed and not event.canceled:
-		if fire_finger < 0 and event.position.x < size.x * 0.5:
+	if firing_enabled and event is InputEventScreenTouch and event.pressed and not event.canceled:
+		if fire_finger < 0 and event.position.x >= size.x * 0.5:
 			fire_finger = event.index
 			fire_position = event.position
 			primary_action.emit()
@@ -64,8 +86,9 @@ func show_drift(value: Vector2) -> void:
 		drift = value
 		queue_redraw()
 
-func show_thrust(value: Vector2) -> void:
-	if not thrust_arrow.is_equal_approx(value):
+func show_thrust(value: Vector2, origin: Vector2) -> void:
+	if not thrust_arrow.is_equal_approx(value) or not thrust_origin.is_equal_approx(origin):
+		thrust_origin = origin
 		thrust_arrow = value
 		queue_redraw()
 
@@ -140,14 +163,14 @@ func _draw() -> void:
 		draw_calibration()
 	if drift.length() > 0.15:
 		var direction := drift.normalized()
-		var start := size * 0.5 + direction * 25
+		var start := thrust_origin + direction * 25
 		var end := start + (drift * 11).limit_length(72)
 		draw_dashed_line(start, end, Color("#e4e9f5"), 2, 5, true, true)
 	if recovery_visible:
 		draw_recovery_target()
 	if thrust_arrow.length() > 0.06:
 		var direction := Vector2(thrust_arrow.x, -thrust_arrow.y).normalized()
-		var start := size * 0.5 + direction * 24
+		var start := thrust_origin + direction * 24
 		var end := start + direction * (10 + thrust_arrow.length() * 36)
 		var tail := end - direction * 7
 		var wing := direction.orthogonal() * 4

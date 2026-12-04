@@ -12,19 +12,22 @@ config_version=5
 
 config/name="Star Drifter"
 config/icon="res://icon.svg"
-run/main_scene="res://testgelaende.tscn"
+run/main_scene="res://konvoi.tscn"
 config/features=PackedStringArray("4.7")
 
 [display]
 
 window/size/viewport_width=960
 window/size/viewport_height=540
+window/size/window_width_override=1920
+window/size/window_height_override=1080
 window/stretch/mode="canvas_items"
 window/stretch/aspect="expand"
 
 [input_devices]
 
 sensors/enable_gravity=true
+sensors/enable_gyroscope=true
 
 [rendering]
 
