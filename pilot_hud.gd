@@ -7,6 +7,8 @@ const GOLD := Color("#ffc982")
 const HOSTILE := Color("#ff8c83")
 const RADAR_RANGE := 1500.0
 const HIGHWAY_COLOR := Color("#7db9ff")
+# Points of interest stay "?" on the near radar until flown this close once.
+const IDENTIFY_RANGE := 700.0
 
 enum ContactKind { HIGHWAY, STATION, ROCK, SHIP, WRECK }
 
@@ -16,6 +18,8 @@ class Contact:
 	var kind: ContactKind
 	var label: String
 	var locked: bool
+	var extent := 0.0  # body radius in metres (rocks)
+	var unknown := false  # found but not yet identified: drawn as "?"
 
 	func _init(offset: Vector3, type: ContactKind, title: String, is_locked: bool) -> void:
 		relative = Vector3(offset.x, 0.0, offset.z)
@@ -31,6 +35,7 @@ var navigation_note := ""
 var mode := ""
 var help_visible := false
 var surface := StyleBoxFlat.new()
+var identified: Dictionary = {}  # label -> true once seen up close
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -82,22 +87,32 @@ func collect_contacts() -> Array[Contact]:
 		add_contact(contacts, flight.stop_position(stop), ContactKind.STATION, flight.STOPS[stop])
 	add_contact(contacts, flight.stop_position(flight.TEST_HUB) + flight.TEST_BUOY_OFFSET, ContactKind.STATION, "Boje B")
 	for rock in flight.sensor_asteroids:
-		add_contact(contacts, rock.position, ContactKind.ROCK, "Asteroid")
+		var rock_contact := add_contact(contacts, rock.position, ContactKind.ROCK, "Asteroid")
+		if rock_contact != null:
+			rock_contact.extent = rock.get_meta("radius", 10.0)
 	for target in flight.targets():
 		if target.visible:
 			add_contact(contacts, target.position, ContactKind.SHIP, flight.target_name(target), target == flight.locked)
-	add_contact(contacts, flight.wreck_field, ContactKind.WRECK, "Wrackfeld")
-	add_contact(contacts, flight.relay_run.landmark, ContactKind.WRECK, "Kreuzerwrack")
+	for wreck in [add_contact(contacts, flight.wreck_field, ContactKind.WRECK, "Wrackfeld"),
+			add_contact(contacts, flight.relay_run.landmark, ContactKind.WRECK, "Kreuzerwrack")]:
+		if wreck == null:
+			continue
+		if wreck.distance_squared < IDENTIFY_RANGE * IDENTIFY_RANGE:
+			identified[wreck.label] = true
+		wreck.unknown = not identified.has(wreck.label)
 	add_contact(contacts, flight.relay_run.approach_point, ContactKind.STATION, "Anflugbake")
 	add_contact(contacts, flight.relay_run.waystation, ContactKind.STATION, flight.relay_run.WAYSTATION_NAME)
 	contacts.sort_custom(func(a: Contact, b: Contact): return a.distance_squared < b.distance_squared)
 	return contacts
 
-func add_contact(contacts: Array[Contact], point: Vector3, kind: ContactKind, label: String, locked := false) -> void:
+func add_contact(contacts: Array[Contact], point: Vector3, kind: ContactKind, label: String, locked := false) -> Contact:
 	var relative: Vector3 = point - flight.ship.position
 	var planar_distance := Vector2(relative.x, relative.z).length_squared()
-	if planar_distance <= RADAR_RANGE * RADAR_RANGE:
-		contacts.append(Contact.new(relative, kind, label, locked))
+	if planar_distance > RADAR_RANGE * RADAR_RANGE:
+		return null
+	var contact := Contact.new(relative, kind, label, locked)
+	contacts.append(contact)
+	return contact
 
 func contact_color(contact: Contact) -> Color:
 	match contact.kind:
@@ -111,6 +126,13 @@ func draw_contact_symbol(point: Vector2, contact: Contact, scale_factor: float) 
 	var color := contact_color(contact)
 	var radius := 4.5 * scale_factor
 	var stroke := maxf(1.0, 1.65 * scale_factor)
+	if contact.unknown:
+		# Unidentified point of interest: a large "?" stands out of the field.
+		var font := ThemeDB.fallback_font
+		var mark := point + Vector2(-5.0, 6.0)
+		draw_string_outline(font, mark, "?", HORIZONTAL_ALIGNMENT_LEFT, -1, 17, 3, Color("#0a1524"))
+		draw_string(font, mark, "?", HORIZONTAL_ALIGNMENT_LEFT, -1, 17, GOLD)
+		return
 	match contact.kind:
 		ContactKind.HIGHWAY:
 			draw_arc(point, radius, 0.0, TAU, 16, color, stroke, true)
@@ -125,7 +147,12 @@ func draw_contact_symbol(point: Vector2, contact: Contact, scale_factor: float) 
 			draw_line(point - Vector2.ONE * radius, point + Vector2.ONE * radius, color, stroke, true)
 			draw_line(point - Vector2(-1, 1) * radius, point + Vector2(-1, 1) * radius, color, stroke, true)
 		ContactKind.ROCK:
-			draw_circle(point, 2.7 * scale_factor, color, true, -1.0, true)
+			# Quiet outline at true size, so a field, a lone rock and the gaps read.
+			var outline := maxf(1.6, contact.extent * scale_factor * RADAR_SCALE)
+			draw_arc(point, outline, 0.0, TAU, 14, Color(QUIET, 0.8), 1.0, true)
+
+# Near radar pixels per metre at symbol scale 1 (RADIUS 62 px over the range).
+const RADAR_SCALE := 62.0 / RADAR_RANGE / 0.55
 
 func draw_radar(box: Rect2, contacts: Array[Contact]) -> void:
 	panel(box, "NAHRADAR")

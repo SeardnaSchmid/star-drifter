@@ -107,9 +107,11 @@ Prüfung (Screenshots 1280×720, `--scene=einfahrt --press=F@0.5`, `--scene=high
 
 Ersetzt den alten Kontaktring (pilot_hud, 88 px, entfernt; Nahradar-Fenster bleibt). Weiter Ring um das
 Schiff (30 % der kürzeren Bildschirmseite, min. 120 px, mind. 12 px außerhalb Geschützring/Schildblase),
-kein durchgezogener Kreis. Jede Masse = Bündel paralleler Schraffurstriche (2 px, Abstand 5,5 px,
-hellblau-weiß), Mitte = Bildschirmpeilung vom projizierten Schiffszentrum. Mit Nähe: Bündel 3° → 16°,
-Striche 7 → 18 px, Helligkeit 0,35 → 0,95; Endstriche kürzer/blasser; Ein-/Ausblenden weich (4/s).
+kein durchgezogener Kreis. Feste radiale Strichplätze rundum (2 px, Abstand 5,5 px, hellblau-weiß);
+jede Masse hellt die Plätze um ihre Bildschirmpeilung auf. Überlagern sich Massen, zeigt jeder Platz nur
+den stärksten Wert (Maximum) → Überlagerung und Anzahl nicht erkennbar, nur belegte Richtungen.
+Alle belegten Striche einheitlich (13 px, Alpha 0,85, keine spitzen Enden); Nähe nur als Breite. Mit Nähe: Bündel 3° → 16°,
+Ein-/Ausblenden weich (4/s).
 
 | Quelle | erste Erfassung |
 |---|---|
@@ -130,6 +132,25 @@ Erste sichtbare Erfassung ~3,8 km → ~8,8 s bis querab. Szenen `radar` (Stand, 
 `asteroiden` (Feld-Vorbeiflug 120 m/s): Peilungen stimmen; im Feld 4–5 Bögen → voll, aber getrennt.
 Nach Umbau auf alle Massen erneut radar/asteroiden/highway geprüft: nur noch ein Ring, keine Fehler.
 
+## 8 · Drei Ebenen: Ring, Nahradar, Sektorkarte (nach C-Beams-Analyse)
+
+- **Ring** (`gravity_radar.gd`): Helligkeit wieder mit Nähe (0,35 → 1), Überlagerung weiter per Maximum.
+  **Rot nur bei Kollisionskurs**: nächster Annäherungspunkt in ≤ 8 s und Abstand < Körperradius + Schild + 25 m
+  (Asteroiden mit echtem Radius, Schiffe 25 m inkl. Eigenbewegung, Ringträger 18 m). Stationen/Tore/Baken
+  warnen nie (Andocken). Ring bleibt der weite Ring aus 7, nicht am Schildrand (Nutzerentscheidung).
+- **Nahradar** (`pilot_hud.gd`): Asteroiden als dezente Kontur in echter Größe (min. 1,6 px).
+  Kreuzerwrack und Wrackfeld als goldenes `?`, bis man einmal auf 700 m heran war.
+- **Sektorkarte** (`sector_survey.gd`, neu): Raster 200 m, alles im Umkreis 1,5 km um das Schiff wird
+  aufgedeckt und bleibt offen; Rest unter dunklem Schleier (Alpha 0,86). Stationsnamen bleiben lesbar.
+  Schiffe werden nicht gespeichert (nur live in der 3D-Szene).
+
+Abnahmeszene `abnahme` (F4): Vorbeiflug 120 m/s, Feld rechts; 9 s Kurs auf Fels; 11,5 s weg nach NO mit
+320 m/s; Karte mit Tab. Ergebnis (`--shots=4,8,10,11,13,20,24 --press=Tab@22`):
+- 4–8 s: Feldbögen wandern vorn rechts → rechts → hinten rechts, normale Farbe.
+- 10–11 s: Bogen Richtung Fels rot; 13 s nach Abdrehen wieder normal; 20 s Feldbögen weg.
+- 24 s Karte: aufgedeckter Streifen um die Flugbahn bei der Asteroidenstation, Rest verschleiert.
+- Nahradar: im Feld nur 2 Felsen in 1,5 km (Feld dünn besetzt) → „mehrere Felsen + Lücke“ nur schwach erkennbar.
+
 ## Offen
 
 - Konvoi-Laufzeit ×3,5 durch neue Distanz – Tempo oder Startpunkt anpassen? (nicht geändert)
@@ -137,6 +158,8 @@ Nach Umbau auf alle Massen erneut radar/asteroiden/highway geprüft: nur noch ei
 - Sichtweiten: kein durchgehender 20-s-Clip (Aufnahme ausstehend, nur auf Nachfrage); Proxy-Lichter sind eckig.
 - Draufsicht: Station Mira außerhalb des Bildes → näher an die Lane (≈450 m) oder stärker herauszoomen?
 - Radar: Schild + Geschütz im Kampf mit Radar nicht geprüft (kein Gefecht auf der Route); Zoomwechsel nur indirekt (Highway-Zoom).
+- Karte: Wrackfeld/Kreuzerwrack beschriftet, obwohl im Nahradar noch `?` → Kartenlabels erst nach Identifizierung?
+- Karte: Szenen-Teleport (F4) deckt den Hafen nicht auf; Erkundung bleibt über Neustart erhalten.
 - Kein Mensch-Test (Reaktion, Maus) mit gespeichertem Profil.
 
 Reproduzieren: `godot --headless --path . --fixed-fps 60 res://tools/route_trial.tscn -- --trial=C`

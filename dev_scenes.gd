@@ -13,6 +13,7 @@ const SCENES := [
 	{"id": "station", "label": "Wegstation · Vorbeiflug 225 m/s gerade, 7 km"},
 	{"id": "radar", "label": "Gravitationsradar · Station rechts, Stand"},
 	{"id": "asteroiden", "label": "Asteroidenfeld · Vorbeiflug 120 m/s"},
+	{"id": "abnahme", "label": "Radar-Abnahme · Feld, Kurs auf Fels, Karte (Tab)"},
 	{"id": "wrack", "label": "Kreuzerwrack · Anflug"},
 	{"id": "testbucht", "label": "Testbucht · Testflug"},
 ]
@@ -31,6 +32,8 @@ static func load_scene(flight: Node, id: String) -> bool:
 		return true
 	flight.restart()
 	flight.dev_menu.hold_velocity = Vector3.ZERO
+	flight.dev_menu.course.clear()
+	flight.dev_menu.course_clock = 0.0
 	if id == "hafen":
 		return true
 	var lane: Vector3 = flight.lane_heading(0)
@@ -74,6 +77,26 @@ static func load_scene(flight: Node, id: String) -> bool:
 			var field: Vector3 = flight.asteroid_station + Vector3(720, 0, 260)
 			place(flight, field + Vector3(-1500, 0, -250), Vector3.RIGHT, 120.0)
 			flight.dev_menu.hold_velocity = Vector3.RIGHT * 120.0
+		"abnahme":
+			# Radar acceptance: safe pass with the field on the right (south),
+			# at 9 s straight at a rock ahead (red warning), at 11.5 s away
+			# north-east and out of range; open the map with Tab afterwards.
+			var field: Vector3 = flight.asteroid_station + Vector3(720, 0, 260)
+			var start: Vector3 = field + Vector3(-1500, 0, -250)
+			place(flight, start, Vector3.RIGHT, 120.0)
+			flight.dev_menu.hold_velocity = Vector3.RIGHT * 120.0
+			var turn_at: Vector3 = start + Vector3.RIGHT * 120.0 * 9.0
+			var aim := Vector3.ZERO
+			var best := INF
+			for rock in flight.sensor_asteroids:
+				var ahead: float = rock.position.x - turn_at.x
+				var distance: float = rock.position.distance_to(turn_at)
+				if ahead > 250.0 and ahead < 700.0 and distance < best:
+					best = distance
+					aim = rock.position
+			if best < INF:
+				flight.dev_menu.course.append({"at": 9.0, "velocity": turn_at.direction_to(aim) * 120.0})
+			flight.dev_menu.course.append({"at": 11.5, "velocity": Vector3(1, 0, -1).normalized() * 320.0})
 		"relais":
 			var exit: Vector3 = flight.lane_entry(1)
 			place(flight, exit - lane * 2200.0, lane, flight.HIGHWAY_SPEED)

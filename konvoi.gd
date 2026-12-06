@@ -89,6 +89,7 @@ var dev_menu := preload("res://dev_menu.gd").new()
 var sight_ranges := preload("res://sight_ranges.gd").new()
 var highway_view := preload("res://highway_view.gd").new()
 var gravity_radar := preload("res://gravity_radar.gd").new()
+var sector_survey := preload("res://sector_survey.gd").new()
 const MIN_VIEW_METRES := 46.0
 const OVERVIEW_METRES := 17600.0
 const SECTOR_FOCUS := Vector3(1400, 0, -7700)
@@ -353,6 +354,9 @@ func mount_desktop_hud(hud: CanvasLayer, test_button: Button, tuning_button: But
 	hud.add_child(gravity_radar)
 	hud.move_child(gravity_radar, 1)
 	gravity_radar.setup(self)
+	hud.add_child(sector_survey)
+	hud.move_child(sector_survey, 0)
+	sector_survey.setup(self)
 	for widget in [telemetry, status, mission_hint, test_button, tuning_button, overview_button,
 		hangar_button, restart_button, collision_lab_button, lock_button, nav_button,
 		vent_button, boost_button, mode_button, brake_button]:

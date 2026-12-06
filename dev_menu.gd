@@ -121,7 +121,9 @@ func hide_menu() -> void:
 
 # Returns true when the key was used by the menu.
 func handle_key(key: Key) -> bool:
-	hold_velocity = Vector3.ZERO
+	if key != KEY_TAB:  # the map may be opened during a scripted pass
+		hold_velocity = Vector3.ZERO
+		course.clear()
 	if key == KEY_F1:
 		if visible:
 			hide_menu()
@@ -151,6 +153,9 @@ func handle_key(key: Key) -> bool:
 var shot_times: Array[float] = []
 # Scenes that need a dead-straight pass at fixed speed set this; any key clears it.
 var hold_velocity := Vector3.ZERO
+# Timed course changes for a held pass: [{at: seconds after load, velocity}].
+var course: Array[Dictionary] = []
+var course_clock := 0.0
 var presses: Array[Dictionary] = []
 var shot_dir := ""
 var shot_clock := 0.0
@@ -179,7 +184,10 @@ func start_from_command_line() -> void:
 		Scenes.load_scene.call_deferred(flight, scene)
 	set_process(not shot_times.is_empty())
 
-func _physics_process(_dt: float) -> void:
+func _physics_process(dt: float) -> void:
+	course_clock += dt
+	while not course.is_empty() and course_clock >= course[0].at:
+		hold_velocity = course.pop_front().velocity
 	if hold_velocity != Vector3.ZERO:
 		flight.velocity = hold_velocity
 		flight.ship.velocity = hold_velocity
