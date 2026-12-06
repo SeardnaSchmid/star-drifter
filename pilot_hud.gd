@@ -6,9 +6,6 @@ const CYAN := Color("#74e0eb")
 const GOLD := Color("#ffc982")
 const HOSTILE := Color("#ff8c83")
 const RADAR_RANGE := 1500.0
-const RING_CONTACT_LIMIT := 5
-const RING_RADIUS := 88.0
-const RING_RANGE := 650.0
 const HIGHWAY_COLOR := Color("#7db9ff")
 
 enum ContactKind { HIGHWAY, STATION, ROCK, SHIP, WRECK }
@@ -90,6 +87,9 @@ func collect_contacts() -> Array[Contact]:
 		if target.visible:
 			add_contact(contacts, target.position, ContactKind.SHIP, flight.target_name(target), target == flight.locked)
 	add_contact(contacts, flight.wreck_field, ContactKind.WRECK, "Wrackfeld")
+	add_contact(contacts, flight.relay_run.landmark, ContactKind.WRECK, "Kreuzerwrack")
+	add_contact(contacts, flight.relay_run.approach_point, ContactKind.STATION, "Anflugbake")
+	add_contact(contacts, flight.relay_run.waystation, ContactKind.STATION, flight.relay_run.WAYSTATION_NAME)
 	contacts.sort_custom(func(a: Contact, b: Contact): return a.distance_squared < b.distance_squared)
 	return contacts
 
@@ -189,8 +189,17 @@ func draw_shorthelp() -> void:
 		["KARTE & SYSTEME", "Tab · Sektorkarte öffnen / schließen", "Linksklick auf Karte · Ziel wählen",
 			"Rechtsklick auf Karte · Temporärer Wegpunkt", "N · Nav-Ziel wechseln", "Q · Ziel aufschalten",
 			"Maus 1 · Feuer", "V · Geschütze entlüften", "T / Shift+T · Testflug / Kollisionstest",
-			"L · Hangar / Esc · Fenster schließen", "F4–F10 · Flugwerte, Zoomgrenzen unter F4"],
+			"L · Hangar / Esc · Fenster schließen", "F1 · Menü (Flugwerte, Anzeige, Tests) / F4 · Szenen"],
 	]
+	if flight.pad_active:
+		columns = [
+			["FLUG · CONTROLLER", "Linker Stick ←→ · Bug drehen", "RT · Schub vorwärts (stufenlos)", "Rechter Stick ←→ · Seitenschub",
+				"LT halten · Bremsen / Highway verlassen", "Ohne Schub · Automatisch bremsen", "X · Abdocken oder Cruise",
+				"A · Andocken oder Highway einfädeln", "LB halten · Nachbrenner (vorläufig)", "B · Assistenz umschalten"],
+			["KARTE & SYSTEME", "View · Sektorkarte öffnen / schließen", "Y · Nächstes Ziel aufschalten",
+				"RB · Feuer", "Steuerkreuz ↑↓ · Flugzoom", "Steuerkreuz ← · Geschütze entlüften", "Steuerkreuz → · Nav-Ziel wechseln",
+				"Start · Kurzhilfe / B · Schließen", "Maus bewegen · zurück zur Maus"],
+		]
 	for column in range(columns.size()):
 		var point := box.position + Vector2(16 + column * 285, 52)
 		text_at(point, columns[column][0], CYAN, 12)
@@ -208,31 +217,10 @@ func draw_shorthelp() -> void:
 		text_at(info + Vector2(0, 50), "Ziel erfasst · %s · %.0f m" % [flight.target_name(flight.locked), range_to_target], GOLD, 12, 550)
 	text_at(info + Vector2(0, 74), "Flugwerte: Mausrad ändern · Linksklick speichern · Esc verwerfen", QUIET, 11)
 
-func draw_flight_cues(contacts: Array[Contact]) -> void:
+func draw_flight_cues(_contacts: Array[Contact]) -> void:
 	var center: Vector2 = flight.camera.unproject_position(flight.ship.position)
 	var speed: float = flight.velocity.length()
-	draw_contact_bearings(center, contacts)
 	var point := Vector2(center.x - 54.0, minf(center.y + 60.0, size.y - 90.0))
 	var label := "%.0f m/s" % speed
 	draw_string_outline(ThemeDB.fallback_font, point, label, HORIZONTAL_ALIGNMENT_CENTER, 108, 18, 3, Color("#080d17"))
 	text_at(point, label, INK, 18, 108, HORIZONTAL_ALIGNMENT_CENTER)
-
-func draw_contact_bearings(center: Vector2, contacts: Array[Contact]) -> void:
-	var directions: Array[Vector2] = []
-	for contact in contacts:
-		if contact.distance_squared > RING_RANGE * RING_RANGE:
-			break
-		if contact.distance_squared < 1.0:
-			continue
-		var bearing: Vector2 = flight.screen_motion(contact.relative).normalized()
-		if directions.any(func(other: Vector2): return other.dot(bearing) > 0.968):
-			continue
-		if directions.is_empty():
-			draw_arc(center, RING_RADIUS, 0.0, TAU, 80, Color("#6a99b829"), 1.0, true)
-		var proximity := 1.0 - sqrt(contact.distance_squared) / RING_RANGE
-		var angle := bearing.angle()
-		var span := lerpf(0.055, 0.16, proximity)
-		draw_arc(center, RING_RADIUS, angle - span, angle + span, 12, Color(0.76, 0.89, 0.94, 0.24 + 0.58 * proximity), 2.3, true)
-		directions.append(bearing)
-		if directions.size() >= RING_CONTACT_LIMIT:
-			return

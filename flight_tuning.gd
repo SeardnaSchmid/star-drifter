@@ -5,13 +5,13 @@ signal editing_changed(editing: bool)
 
 const Session := preload("res://game_session.gd")
 const PARAMETERS := [
-	{"id": "speed", "key": KEY_F4, "label": "Manövertempo", "unit": "m/s", "min": 2.0, "max": 400.0, "step": 5.0},
-	{"id": "turn", "key": KEY_F5, "label": "Wendigkeit", "unit": "°/s", "min": 5.0, "max": 240.0, "step": 5.0},
-	{"id": "thrust", "key": KEY_F6, "label": "Vorwärtsschub", "unit": "m/s²", "min": 0.3, "max": 80.0, "step": 1.0},
-	{"id": "brake", "key": KEY_F7, "label": "Bremskraft", "unit": "%", "min": 25.0, "max": 250.0, "step": 10.0},
-	{"id": "cruise", "key": KEY_F8, "label": "Cruise-Tempo", "unit": "m/s", "min": 5.0, "max": 390.0, "step": 5.0},
-	{"id": "lateral", "key": KEY_F9, "label": "Seitenschub", "unit": "m/s²", "min": 0.1, "max": 60.0, "step": 0.5},
-	{"id": "boost", "key": KEY_F10, "label": "Nachbrenner-Tempo", "unit": "m/s", "min": 2.0, "max": 410.0, "step": 5.0},
+	{"id": "speed", "key": 0, "label": "Manövertempo", "unit": "m/s", "min": 2.0, "max": 400.0, "step": 5.0},
+	{"id": "turn", "key": 0, "label": "Wendigkeit", "unit": "°/s", "min": 5.0, "max": 240.0, "step": 5.0},
+	{"id": "thrust", "key": 0, "label": "Vorwärtsschub", "unit": "m/s²", "min": 0.3, "max": 80.0, "step": 1.0},
+	{"id": "brake", "key": 0, "label": "Bremskraft", "unit": "%", "min": 25.0, "max": 250.0, "step": 10.0},
+	{"id": "cruise", "key": 0, "label": "Cruise-Tempo", "unit": "m/s", "min": 5.0, "max": 390.0, "step": 5.0},
+	{"id": "lateral", "key": 0, "label": "Seitenschub", "unit": "m/s²", "min": 0.1, "max": 60.0, "step": 0.5},
+	{"id": "boost", "key": 0, "label": "Nachbrenner-Tempo", "unit": "m/s", "min": 2.0, "max": 410.0, "step": 5.0},
 	{"id": "zoom_near", "key": 0, "label": "Flugzoom · Nahgrenze", "unit": "m", "min": 60.0, "max": 4000.0, "step": 25.0},
 	{"id": "zoom_far", "key": 0, "label": "Flugzoom · Ferngrenze", "unit": "m", "min": 60.0, "max": 4000.0, "step": 25.0},
 	{"id": "thrust_view", "key": 0, "label": "Düsenanzeige", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0,
@@ -106,11 +106,6 @@ func open(index := 0) -> void:
 	select_parameter(index)
 
 func handle_key(key: Key) -> bool:
-	# F4 on an open panel unfolds the parameter list for quick switching.
-	if visible and key == KEY_F4:
-		if not selector.get_popup().visible:
-			selector.show_popup()
-		return true
 	for index in range(PARAMETERS.size()):
 		if PARAMETERS[index].key != 0 and key == PARAMETERS[index].key:
 			open(index)
@@ -177,7 +172,7 @@ func refresh() -> void:
 	readout.text = ("%s %s" % [amount, parameter.unit]).strip_edges()
 	subtract.disabled = value <= minimum(parameter)
 	add.disabled = value >= maximum(parameter)
-	hint.text = "Werte werden im Flug sofort wirksam. F4 · Parameter wählen"
+	hint.text = "Werte werden im Flug sofort wirksam. F1 · Menü"
 
 func finish(save: bool) -> void:
 	if not visible:

@@ -38,6 +38,15 @@ const CAMERA_RESPONSE := 7.0
 var camera_lead := Vector3.ZERO
 var brake_thrust_multiplier := 1.0
 var mouse_flight := OS.has_feature("pc") and DisplayServer.get_name() != "headless"
+# Xbox controller (any SDL-mapped gamepad). The last device used owns the aim:
+# touching the pad hands it over, moving the mouse takes it back.
+const PAD_DEADZONE := 0.18
+const PAD_TRIGGER := 0.35
+# Left stick turns the hull; full deflection asks for the full turn rate.
+const PAD_TURN_LEAD := PI / 2
+var pad_active := false
+var pad_device := 0
+var last_mouse := Vector2.INF
 var cargo: Node3D
 var cargo_beacon: MeshInstance3D
 var carried_cargo: MeshInstance3D
@@ -709,6 +718,9 @@ func build_space_background() -> void:
 	add_child(hull_flow)
 
 func pointer_in_view() -> bool:
+	# The pad steers the hull directly: no pointer, no camera look-ahead.
+	if pad_active:
+		return false
 	return mouse_flight and get_window().has_focus() and get_viewport().get_visible_rect().has_point(get_viewport().get_mouse_position())
 
 func flight_plane_point(pixel: Vector2) -> Vector3:
@@ -722,6 +734,37 @@ func camera_offset() -> Vector3:
 func camera_look_ahead() -> Vector3:
 	var center := get_viewport().get_visible_rect().get_center()
 	return (flight_plane_point(get_viewport().get_mouse_position()) - flight_plane_point(center)) * POINTER_LOOK_AHEAD
+
+# Stick with a radial deadzone, rescaled to 0..1 past it. Screen axes (y down).
+func pad_stick(x_axis: JoyAxis, y_axis: JoyAxis) -> Vector2:
+	var raw := Vector2(Input.get_joy_axis(pad_device, x_axis), Input.get_joy_axis(pad_device, y_axis))
+	var length := raw.length()
+	if length < PAD_DEADZONE:
+		return Vector2.ZERO
+	return raw / length * minf(1.0, (length - PAD_DEADZONE) / (1.0 - PAD_DEADZONE))
+
+# Right trigger travel past a small deadzone, 0..1.
+func pad_throttle() -> float:
+	return clampf(inverse_lerp(0.08, 1.0, Input.get_joy_axis(pad_device, JOY_AXIS_TRIGGER_RIGHT)), 0.0, 1.0)
+
+func pad_trigger(axis: JoyAxis) -> bool:
+	return Input.get_joy_axis(pad_device, axis) > PAD_TRIGGER
+
+func pad_held(button: JoyButton) -> bool:
+	return pad_active and Input.is_joy_button_pressed(pad_device, button)
+
+# Stick or trigger motion hands control to the pad; a real mouse move takes it back.
+func update_input_device() -> void:
+	var mouse := get_viewport().get_mouse_position()
+	if last_mouse != Vector2.INF and mouse.distance_squared_to(last_mouse) > 25.0:
+		pad_active = false
+	last_mouse = mouse
+	for device in Input.get_connected_joypads():
+		for axis in [JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, JOY_AXIS_TRIGGER_LEFT, JOY_AXIS_TRIGGER_RIGHT]:
+			if absf(Input.get_joy_axis(device, axis)) > 0.5:
+				pad_device = device
+				pad_active = true
+				return
 
 func update_camera(dt := 0.0) -> void:
 	if dt == 0.0:
@@ -750,6 +793,14 @@ func dust_glow(speed: float) -> float:
 	return clampf(speed / maxf(max_speed_mps, 1.0), 0.0, 1.0)
 
 func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventJoypadButton and event.pressed:
+		pad_device = event.device
+		pad_active = true
+		if event.button_index == JOY_BUTTON_Y:
+			cycle_target()
+		elif event.button_index == JOY_BUTTON_BACK:
+			open_scene_select()
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.physical_keycode == KEY_R:
 			restart()
@@ -838,6 +889,8 @@ func update_turrets(dt: float) -> void:
 		fire()
 
 func trigger_held() -> bool:
+	if controls.firing_enabled and pad_held(JOY_BUTTON_RIGHT_SHOULDER):
+		return true
 	return controls.trigger_held() or (not mouse_flight and (Input.is_physical_key_pressed(KEY_F) or Input.is_physical_key_pressed(KEY_SPACE)))
 
 func turret_ring_direction(yaw: float) -> Vector2:
@@ -1017,15 +1070,25 @@ func _physics_process(dt: float) -> void:
 		position_history.pop_front()
 	update_steering(dt, Input.get_gravity())
 	update_shots(dt)
+	update_input_device()
 	var stick := controls.thrust_input()
 	var keys := Vector2(int(right) - int(left), int(accelerate) - int(reverse))
+	var pad_turn := 0.0
+	if pad_active:
+		# RT = throttle (analog), right stick sideways = lateral thrust, left stick = turn.
+		pad_turn = pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y).x
+		var strafe := pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y).x
+		keys = (keys + Vector2(strafe, pad_throttle())).limit_length()
 	var translation := keys if mouse_flight else (tilt_input + keys).limit_length()
 	var braking := standby or brake_requested()
 	var turn_limit := deg_to_rad(max_turn_deg)
 	if mouse_flight:
 		full_turn = false
 		target_heading = ship.rotation.y
-		if pointer_in_view():
+		if pad_active:
+			target_heading = ship.rotation.y - pad_turn * PAD_TURN_LEAD
+			turn_limit *= absf(pad_turn)
+		elif pointer_in_view():
 			var pixel := get_viewport().get_mouse_position()
 			if pixel.distance_squared_to(camera.unproject_position(ship.position)) > 16.0:
 				var aim := flight_plane_point(pixel) - ship.position

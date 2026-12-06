@@ -11,9 +11,9 @@ config_version=5
 [application]
 
 config/name="Star Drifter"
-config/icon="res://icon.svg"
 run/main_scene="res://konvoi.tscn"
 config/features=PackedStringArray("4.7")
+config/icon="res://icon.svg"
 
 [display]
 

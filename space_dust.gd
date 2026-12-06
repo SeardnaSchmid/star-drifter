@@ -16,6 +16,8 @@ const BANDS := [
 const BASE_TILE := 100.0
 # Seconds of motion each streak shows.
 const STREAK_TIME := 0.07
+# Extra smear for the optional speed streaks (highway_view.gd).
+var streak_scale := 1.0
 
 var material := ShaderMaterial.new()
 
@@ -73,7 +75,7 @@ func refresh(focus: Vector3, view: float, velocity: Vector3, ship_position: Vect
 	material.set_shader_parameter("focus", focus)
 	material.set_shader_parameter("ship", ship_position)
 	material.set_shader_parameter("direction", velocity / speed if speed > 0.5 else Vector3.FORWARD)
-	material.set_shader_parameter("streak_length", clampf(speed * STREAK_TIME, dot_size, view * 0.22))
+	material.set_shader_parameter("streak_length", clampf(speed * STREAK_TIME * streak_scale, dot_size, view * 0.22 * streak_scale))
 	material.set_shader_parameter("dot_size", dot_size)
 	material.set_shader_parameter("visibility", glow)
 	material.set_shader_parameter("tiles", tiles)

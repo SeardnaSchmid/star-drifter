@@ -34,6 +34,8 @@ func _ready() -> void:
 	launch.custom_minimum_size.y = 48
 	launch.pressed.connect(func(): get_tree().change_scene_to_file("res://konvoi.tscn"))
 	column.add_child(launch)
+	# Controller: A starts right away.
+	launch.grab_focus.call_deferred()
 	column.add_child(heading("Steuerung: Neigung"))
 	var sliders := GridContainer.new()
 	sliders.columns = 3

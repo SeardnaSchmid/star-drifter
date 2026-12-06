@@ -28,5 +28,29 @@
     "seen": 1795877602.667897,
     "ast_hash": "3b68c975260cf976891d39e26fda0dcc",
     "semantic_hash": ""
+  },
+  "docs/route_solar_relay/protokoll.md": {
+    "mtime": 1796516218.9669747,
+    "seen": 1796516219.329337,
+    "ast_hash": "7b6ddc2c28db6c2313dca874067d1eba",
+    "semantic_hash": ""
+  },
+  "docs/route_solar_relay/ablegen_A_behind.mp4": {
+    "mtime": 1796506017.645016,
+    "seen": 1796512069.9031312,
+    "ast_hash": "4049b8bea80b74f45cd020817117d034",
+    "semantic_hash": ""
+  },
+  "docs/route_solar_relay/ablegen_A_front.mp4": {
+    "mtime": 1796506011.2635443,
+    "seen": 1796512069.9031324,
+    "ast_hash": "56fb3553099f4944d9ee51d78703698b",
+    "semantic_hash": ""
+  },
+  "docs/route_solar_relay/clips/radar_station_vorbeiflug.mp4": {
+    "mtime": 1796515646.8825395,
+    "seen": 1796515694.6437728,
+    "ast_hash": "9b8649059aa8725dc05782487e22748c",
+    "semantic_hash": ""
   }
 }
