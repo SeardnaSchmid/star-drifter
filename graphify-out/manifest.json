@@ -30,9 +30,9 @@
     "semantic_hash": ""
   },
   "docs/route_solar_relay/protokoll.md": {
-    "mtime": 1796517015.610736,
-    "seen": 1796517015.9794853,
-    "ast_hash": "476358082ec01c3a0d2d26d18c89dd0c",
+    "mtime": 1796943263.5649312,
+    "seen": 1796943275.3639975,
+    "ast_hash": "9898918e6b6b71a3dfe9c8514e2bd6c7",
     "semantic_hash": ""
   },
   "docs/route_solar_relay/ablegen_A_behind.mp4": {
@@ -51,6 +51,36 @@
     "mtime": 1796515646.8825395,
     "seen": 1796515694.6437728,
     "ast_hash": "9b8649059aa8725dc05782487e22748c",
+    "semantic_hash": ""
+  },
+  "docs/design/highway-tor.md": {
+    "mtime": 1796591279.9747927,
+    "seen": 1796591290.8313208,
+    "ast_hash": "0f065eab8b7f7e592c8e2dcfac4516a5",
+    "semantic_hash": ""
+  },
+  "docs/design/highway-tor.png": {
+    "mtime": 1796589871.2393014,
+    "seen": 1796590693.16327,
+    "ast_hash": "935462be45aff1c55d82fa2080a05e06",
+    "semantic_hash": ""
+  },
+  "docs/design/highway-torbruecke.png": {
+    "mtime": 1796590168.8525941,
+    "seen": 1796590693.1632717,
+    "ast_hash": "b8a3452d59885c9028712c67b7b2a6a5",
+    "semantic_hash": ""
+  },
+  "docs/route_solar_relay/clips/lane_band_highway.png": {
+    "mtime": 1796560511.0474443,
+    "seen": 1796590693.1632729,
+    "ast_hash": "9770f6e62691ac9ece7c31513e8b20fb",
+    "semantic_hash": ""
+  },
+  "docs/route_solar_relay/clips/lane_band_seitlich.png": {
+    "mtime": 1796560511.0496366,
+    "seen": 1796590693.1632743,
+    "ast_hash": "13753028c2fc1597edd69b3b032d362e",
     "semantic_hash": ""
   }
 }

@@ -13,30 +13,52 @@ var pursuit_time := 0.0
 var escort_systems := CombatSystems.new()
 
 var dock := Node3D.new()
-const STOPS := ["Solarhafen", "Relaisstation", "Asteroidenstation", "Sprungtor Nord", "Kühlmitteldepot", "Sperrtor Ost", "Testbucht"]
-const TEST_HUB := 6
-const STOP_OFFSETS: Array[Vector3] = [
-	# Relay 12 km of highway north of the port (192 m launch gate + 12 000 m + 390 m);
-	# the asteroid station and the north gate moved with it to keep their lanes.
-	Vector3.ZERO, Vector3(0, 0, -12582), Vector3(4100, 0, -13432),
-	Vector3(-2000, 0, -15482), Vector3(2450, 0, -2300), Vector3(4800, 0, -2120), Vector3(-1550, 0, -650),
-]
-const HIGHWAYS: Array[Vector2i] = [
-	Vector2i(0, 1), Vector2i(1, 2), Vector2i(1, 3), Vector2i(0, 4), Vector2i(TEST_HUB, 1),
-]
+const StationLayout := preload("res://station_layout.gd")
+const LevelData := preload("res://levels/level_data.gd")
+const StopDef := preload("res://levels/stop_def.gd")
+const FieldBuilder := preload("res://builders/field_builder.gd")
+# The level this sector builds from; the Stationen node loads it. Stops and
+# links are addressed by id — the numeric order (station_positions) is an
+# implementation detail, never a semantic.
+var level: LevelData = null
+var STOPS: Array[String] = []
+var stops_by_id: Dictionary = {}
+var station_positions := PackedVector3Array()
+# One carriageway of one link. Legs of a two-way link form adjacent pairs
+# (forward, back); a one-way link contributes a single leg.
+class Leg:
+	var link_index: int
+	var from: String
+	var to: String
+	var opposite: int
+var legs: Array[Leg] = []
+var port_index := -1
+var relay_index := -1
+var asteroid_station_index := -1
+var test_hub_index := -1
 const HIGHWAY_SPEED := 420.0
 const HIGHWAY_ACCELERATION := 155.0
 const HIGHWAY_LAUNCH_ACCELERATION := 310.0
 const HIGHWAY_SYNC_SECONDS := 0.20
 const HIGHWAY_FLASH_SECONDS := 0.60
 const HIGHWAY_ENTRY_ALIGNMENT := 0.72
-const HIGHWAY_HALF_WIDTH := 92.0
+# Twin one-way carriageways per link: each direction rides its own narrower
+# lane, offset right of travel (right-hand traffic). The offset keeps a wide
+# flyable median between the two, so hubs stay open for the ship.
+const HIGHWAY_LANE_OFFSET := 70.0
+const HIGHWAY_LANE_HALF := 34.0
+# Ring opening radius (docs/design/highway-tor.md): the hoop stands across
+# its carriageway and the lane (68 m wide) passes through an 84 m opening;
+# an off-course approach meets the arch, not free space.
+const RING_RADIUS := HIGHWAY_LANE_HALF + 8.0
+# Wedge plates of the upper arch, shoulder to shoulder over the top.
+const UPPER_PLATES := 7
+# Gravity range of a fixed highway gate; the radar marks every gate itself.
+const GRAVITY_MARK_RANGE := 2600.0
 # Leaving a highway hands the ship back at a manoeuvring speed, not at cruise.
 const HIGHWAY_EXIT_SPEED := 80.0
 const HIGHWAY_RING_SPACING := 1680.0
 const GATE_OFFSET := 390.0
-const LAUNCH_GATE_OFFSET := 192.0
-const TEST_GATE_OFFSET := 670.0
 const TEST_BUOY_OFFSET := Vector3(327, 0, -495)
 const GATE_ACTIVATION_DISTANCE := 85.0
 const FLIGHT_VIEW_METRES := 430.0
@@ -47,7 +69,19 @@ const INNER_SHIP_LIMIT := Vector2(62.0, 65.0)
 const OUTER_DOCK_SIZE := Vector2(132.0, 410.0)
 const OUTER_SHIP_LIMIT := Vector2(108.0, 320.0)
 const OUTER_BERTH_OFFSET := Vector3(410.0, 0.0, 20.0)
-var active_leg := -1
+const LANE_IDLE_STRENGTH := 1.0
+const LANE_ACTIVE_GAIN := 1.15
+var lane_materials: Dictionary[int, ShaderMaterial] = {}
+var active_leg := -1:
+	set(value):
+		if active_leg == value:
+			return
+		if lane_materials.has(active_leg):
+			lane_materials[active_leg].set_shader_parameter("strength", LANE_IDLE_STRENGTH)
+		active_leg = value
+		if lane_materials.has(value):
+			lane_materials[value].set_shader_parameter("strength", LANE_IDLE_STRENGTH * LANE_ACTIVE_GAIN)
+
 var lane_speed := 0.0
 var lane_request := false
 var highway_sync_remaining := 0.0
@@ -55,23 +89,34 @@ class HighwayRing:
 	var position: Vector3
 	var lane: int
 	var progress: float
+	var leg: int
 	var plasma: Array[ShaderMaterial] = []
+	# The ring's energy coupling plate: the later damage mechanics aims at
+	# the visible plate centre of this node.
+	var coupling: Node3D
 
-	func _init(at: Vector3, route_index: int, fraction: float) -> void:
+	func _init(at: Vector3, route_index: int, fraction: float, leg_index: int) -> void:
 		position = at
 		lane = route_index
 		progress = fraction
+		leg = leg_index
 
 	func set_pulse(strength: float) -> void:
 		for material in plasma:
 			material.set_shader_parameter("entry_pulse", strength)
 
 var highway_rings: Array[HighwayRing] = []
-var ring_pylons: Array[Vector3] = []  # both carriers of every highway ring (gravity radar)
+# Every entity with mass registers itself here (add_gravity_mark): the radar
+# shows each as its own mark, so nothing placed in the world stays unseen.
+var gravity_marks: Array[Dictionary] = []
+var gravity_version := 0
 var flashing_ring: HighwayRing
 var highway_flash: Tween
-var plasma_core: TorusMesh
-var plasma_halo: TorusMesh
+# Highway gate construction: shared ctx (paint palette, ring meshes) and the
+# global tuning defaults, rebuilt per level.
+const HighwayBuilder := preload("res://builders/highway_builder.gd")
+var highway_ctx
+var highway_tuning: Dictionary = {}
 var pilot_hud := preload("res://pilot_hud.gd").new()
 var convoy_leg := 0
 var nav_button := Button.new()
@@ -107,6 +152,7 @@ const BOOST_SECONDS := 2.0
 const FRIGATE_TUNING := {
 	"speed": 100.0, "turn": 93.0, "thrust": 50.0, "brake": 70.0, "cruise": 225.0,
 	"lateral": 15.1, "boost": 150.0, "zoom_near": 60.0, "zoom_far": 300.0, "thrust_view": 1.0,
+	"radar": 27.0, "scan": 30.0,
 }
 const RECHARGE_SECONDS := 5.0
 var boost_charge := BOOST_SECONDS
@@ -134,6 +180,16 @@ var route := Route.HIGHWAY
 var convoy_attacked := false
 var encounter_finished := false
 var repair_credit := 0.0
+# Destroying the freighter pays a bounty that repairs the hull at the dock.
+var kill_credit := 0
+var bounty_flash := 0.0
+const BOUNTY_REWARD := 30
+const BOUNTY_FLASH_SECONDS := 3.5
+var boom_player := AudioStreamPlayer.new()
+# Screen kick from hits; decays in update_camera.
+var camera_kick := Vector3.ZERO
+# One-shot explosion effects: {node, vel, spin, age, life, fade_at, max_scale}.
+var fx_items: Array[Dictionary] = []
 var impacts := preload("res://sandbox_impacts.gd").new()
 var movable_rocks: Array[CharacterBody3D] = []
 var rock_origins: Array[Transform3D] = []
@@ -157,7 +213,7 @@ func apply_hull() -> void:
 		"brake": 100.0, "cruise": CRUISE_SPEED,
 		"lateral": lateral_force_n / mass_kg, "boost": max_speed_mps,
 		"zoom_near": maxf(FLIGHT_ZOOM_NEAR, minimum_view()), "zoom_far": FLIGHT_ZOOM_FAR,
-		"thrust_view": 1.0,
+		"thrust_view": 1.0, "radar": 27.0, "scan": 30.0,
 	}
 	if hull.id == Catalog.PLAYER_FRIGATE:
 		stock.merge(FRIGATE_TUNING, true)
@@ -174,6 +230,8 @@ func apply_flight_tuning(values: Dictionary) -> void:
 	brake_thrust_multiplier = 1.25 * float(values["brake"]) / 100.0
 	cruise_travel_speed = values["cruise"]
 	nozzles_show_real_thrust = values["thrust_view"] >= 0.5
+	gravity_radar.view_share = float(values["radar"]) / 100.0
+	gravity_radar.scan_interval = 1.0 / maxf(float(values["scan"]), 1.0)
 	if not overview_selected:
 		combat_zoom = clamped_flight_zoom(combat_zoom)
 
@@ -193,7 +251,7 @@ func camera_offset() -> Vector3:
 	return super() * maxf(1.0, camera.size / 115.0)
 
 func camera_look_ahead() -> Vector3:
-	return super().limit_length(48.0)
+	return super().limit_length(30.0)
 
 func update_camera(dt := 0.0) -> void:
 	combat_zoom = OVERVIEW_METRES / camera_scale() if overview_selected else clamped_flight_zoom(combat_zoom)
@@ -206,7 +264,7 @@ func update_camera(dt := 0.0) -> void:
 	super(dt)
 	combat_zoom = chosen_zoom
 	if overview_selected:
-		var focus := START + SECTOR_FOCUS
+		var focus := port_position() + SECTOR_FOCUS
 		camera.position = focus + camera_offset()
 		camera.look_at(focus, Vector3.UP)
 	else:
@@ -217,6 +275,9 @@ func update_camera(dt := 0.0) -> void:
 	highway_tunnel.refresh(self, travel_camera.blend, dt)
 	sight_ranges.refresh(camera, ship.position)
 	update_foreground_visibility()
+	camera_kick = camera_kick.move_toward(Vector3.ZERO, 26.0 * dt)
+	if not overview_selected:
+		camera.position += camera_kick
 
 # Pointer sideways from screen centre, -1 (left edge) .. 1 (right edge).
 func look_pointer() -> float:
@@ -245,7 +306,22 @@ func refresh_overview_button() -> void:
 	overview_button.text = text + (" · Tab" if mouse_flight else "")
 
 func _ready() -> void:
+	var layout: StationLayout = $Stationen
+	level = layout.level
+	STOPS = level.stop_names()
+	for index in range(level.stops.size()):
+		stops_by_id[level.stops[index].id] = index
+	for point in layout.world_positions():
+		station_positions.append(point)
+	port_index = stop_of_kind(StopDef.Kind.PORT)
+	relay_index = stop_of_kind(StopDef.Kind.RELAY)
+	asteroid_station_index = stop_of_kind(StopDef.Kind.ASTEROID_STATION)
+	test_hub_index = stop_of_kind(StopDef.Kind.TEST_HUB)
+	legs = build_legs()
 	super()
+	add_child(boom_player)
+	boom_player.stream = explosion_sound()
+	boom_player.volume_db = -4.0
 	var hud := lock_button.get_parent()
 	hud.add_child(nav_button)
 	nav_button.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
@@ -482,6 +558,7 @@ func dock_ship() -> void:
 	ship.rotation.y = 0.0
 	target_heading = 0.0
 	yaw_rate = 0.0
+	bank_angle = 0.0
 	velocity = Vector3.ZERO
 	ship.velocity = Vector3.ZERO
 	refresh_mode_button()
@@ -496,8 +573,8 @@ func start_test_flight() -> void:
 	controls.clear()
 	docked = false
 	impacts.bodies[ship].anchored = false
-	ship.position = stop_position(TEST_HUB)
-	var heading := ship.position.direction_to(stop_position(1))
+	ship.position = stop_position(test_hub_index)
+	var heading := ship.position.direction_to(relay_position())
 	target_heading = atan2(-heading.x, -heading.z)
 	ship.rotation.y = target_heading
 	launch_pointer = get_viewport().get_mouse_position() if mouse_flight else Vector2.INF
@@ -531,7 +608,9 @@ func move_player(dt: float) -> void:
 	var state := impacts.bodies[ship]
 	state.player_speed_after_hit = minf(state.player_speed_after_hit, velocity.length())
 	var speed := velocity.length()
+	var before := ship.position
 	var collided := impacts.move(ship, dt, yaw_rate)
+	flash_crossed_ring(before, ship.position)
 	velocity = ship.velocity
 	if collided and active_leg >= 0:
 		active_leg = -1
@@ -676,10 +755,10 @@ func build_level() -> void:
 	impacts.add_ship(escort, fighter)
 	escort_gun = build_weapon_mounts(escort, fighter)[0]
 	add_child(dock)
-	dock.position = START
+	dock.position = port_position()
 	build_port()
 	add_child(test_bay)
-	test_bay.position = stop_position(TEST_HUB) + Vector3(-270, 0, 235)
+	test_bay.position = stop_position(test_hub_index) + Vector3(-270, 0, 235)
 	test_bay.closed.connect(close_test_bay)
 	build_sandbox_landmarks()
 	add_child(relay_run)
@@ -688,30 +767,84 @@ func build_level() -> void:
 	add_child(highway_view)
 	sight_ranges.register(enemy, sight_ranges.FREIGHTER)
 	sight_ranges.register(escort, sight_ranges.SMALL_SHIP)
-	plasma_core =ring_mesh(HIGHWAY_HALF_WIDTH + 1.5, HIGHWAY_HALF_WIDTH + 5.5)
-	plasma_halo = ring_mesh(HIGHWAY_HALF_WIDTH - 3.5, HIGHWAY_HALF_WIDTH + 11.0)
-	for lane in range(HIGHWAYS.size()):
-		var forward_leg := lane * 2
+	# Global highway tuning defaults; a level may override them later.
+	highway_tuning = {
+		"lane_half": HIGHWAY_LANE_HALF,
+		"lane_idle": LANE_IDLE_STRENGTH,
+		"lane_gain": LANE_ACTIVE_GAIN,
+		"ring_radius": RING_RADIUS,
+		"upper_plates": UPPER_PLATES,
+		"gravity_mark_range": GRAVITY_MARK_RANGE,
+	}
+	highway_ctx = HighwayBuilder.Ctx.new()
+	HighwayBuilder.setup_ctx(highway_ctx, highway_tuning)
+	# Lanes per link in data order: a two-way link contributes its forward and
+	# backward leg, a one-way link its single leg.
+	var legs_of_link: Dictionary = {}
+	var link_order: Array[int] = []
+	for index in range(legs.size()):
+		var link_index: int = legs[index].link_index
+		if not legs_of_link.has(link_index):
+			legs_of_link[link_index] = []
+			link_order.append(link_index)
+		legs_of_link[link_index].append(index)
+	for link_index in link_order:
+		var link := level.links[link_index]
+		var pair: Array = legs_of_link[link_index]
+		var forward_leg: int = pair[0]
 		var from := lane_entry(forward_leg)
-		var to := lane_entry(forward_leg ^ 1)
-		var heading := from.direction_to(to)
+		var to := lane_exit(forward_leg)
 		var intervals := maxi(1, roundi(from.distance_to(to) / HIGHWAY_RING_SPACING))
+		if link.one_way or pair.size() == 1:
+			# One-way: lane band, ring chain and single gates on one side only.
+			HighwayBuilder.build_lane(self, highway_ctx, highway_tuning, forward_leg, from, to,
+				lane_materials, active_leg)
+			for ring in range(intervals + 1):
+				var solo := HighwayRing.new(from.lerp(to, float(ring) / intervals), link_index,
+					float(ring) / intervals, forward_leg)
+				highway_rings.append(solo)
+				HighwayBuilder.build_single_gate(self, highway_ctx, highway_tuning, solo.position,
+					lane_heading(forward_leg), Color("#58bcff"),
+					ring_caption(forward_leg, ring, intervals), solo)
+			continue
+		var back_leg: int = pair[1]
+		HighwayBuilder.build_lane(self, highway_ctx, highway_tuning, forward_leg, from, to,
+			lane_materials, active_leg)
+		HighwayBuilder.build_lane(self, highway_ctx, highway_tuning, back_leg,
+			lane_entry(back_leg), lane_exit(back_leg), lane_materials, active_leg)
 		for ring in range(intervals + 1):
 			var progress := float(ring) / intervals
-			var position := from.lerp(to, progress)
-			var entry := HighwayRing.new(position, lane, progress)
-			highway_rings.append(entry)
-			var caption: String = ""
-			if ring == 0:
-				caption = STOPS[lane_stop(forward_leg ^ 1)]
-			elif ring == intervals:
-				caption = STOPS[lane_stop(forward_leg)]
-			var accent := Color.AQUAMARINE if lane == 0 and ring == 0 else Color("#58bcff")
-			build_highway_ring(position, heading, caption, accent, entry)
+			# The twin rings share a cross line: the return carriageway counts
+			# its progress from the far end, so its fraction mirrors.
+			var forward_at: Vector3 = from.lerp(to, progress)
+			var back_at: Vector3 = lane_entry(back_leg).lerp(lane_exit(back_leg), 1.0 - progress)
+			var forward_entry := HighwayRing.new(forward_at, link_index, progress, forward_leg)
+			var back_entry := HighwayRing.new(back_at, link_index, 1.0 - progress, back_leg)
+			highway_rings.append(forward_entry)
+			highway_rings.append(back_entry)
+			var accent := Color.AQUAMARINE if link_index == 0 and ring == 0 else Color("#58bcff")
+			HighwayBuilder.build_gate_pair(self, highway_ctx, highway_tuning,
+				forward_at, lane_heading(forward_leg), back_at,
+				lane_heading(back_leg), accent, Color("#58bcff"),
+				ring_caption(forward_leg, ring, intervals),
+				ring_caption(back_leg, intervals - ring, intervals),
+				forward_entry, back_entry)
 	build_launch_guides()
-	var failed_leg := stop_position(4).direction_to(stop_position(5))
-	build_highway_ring(stop_position(4) + failed_leg * GATE_OFFSET, failed_leg, "Highway außer Betrieb", Color.ORANGE)
-	build_highway_ring(stop_position(5) - failed_leg * GATE_OFFSET, -failed_leg, "Highway außer Betrieb", Color.ORANGE)
+	# Out of service: every closed link shows double gates with no light groove
+	# at either end of the failed route.
+	for link in level.links:
+		if not link.closed:
+			continue
+		var failed_leg := stop(link.a).direction_to(stop(link.b))
+		var failed_cross: Vector3 = failed_leg.cross(Vector3.UP)
+		for end in [0, 1]:
+			var end_stop: String = link.a if end == 0 else link.b
+			var axis_at: Vector3 = stop(end_stop) + failed_leg * gate_offset_for_stop(stops_by_id[end_stop]) \
+				* (1.0 if end == 0 else -1.0)
+			HighwayBuilder.build_gate_pair(self, highway_ctx, highway_tuning,
+				axis_at + failed_cross * HIGHWAY_LANE_OFFSET, failed_leg,
+				axis_at - failed_cross * HIGHWAY_LANE_OFFSET, -failed_leg,
+				Color.ORANGE, Color.ORANGE, "Highway außer Betrieb", "Highway außer Betrieb", null, null)
 	for child in get_children():
 		if child is MeshInstance3D:
 			foreground_meshes.append(child)
@@ -719,59 +852,15 @@ func build_level() -> void:
 		if child is MeshInstance3D:
 			foreground_meshes.append(child)
 
-func ring_mesh(inner: float, outer: float) -> TorusMesh:
-	var mesh := TorusMesh.new()
-	mesh.inner_radius = inner
-	mesh.outer_radius = outer
-	mesh.rings = 48
-	mesh.ring_segments = 8
-	return mesh
-
-func build_highway_ring(at: Vector3, heading: Vector3, caption: String, color: Color, entry: HighwayRing = null) -> void:
-	var gate := Node3D.new()
-	add_child(gate)
-	gate.position = at
-	gate.rotation.y = atan2(-heading.z, heading.x)
-	if entry != null:
-		entry.plasma.append(add_ring_plasma(gate, plasma_halo, color, 0.21))
-		entry.plasma.append(add_ring_plasma(gate, plasma_core, color, 1.0))
-	for side in [-1, 1]:
-		var edge: float = side * (HIGHWAY_HALF_WIDTH + 13.0)
-		block(gate, Vector3(0, 0, edge), Vector3(26, 19, 25), Color("#3d5367"))
-		block(gate, Vector3(0, 10, edge + side * 2.0), Vector3(18, 5, 15), Color("#647e8e"))
-		ring_pylons.append(gate.to_global(Vector3(0, 0, edge)))
-		ship_light(gate, Vector3(0, 11, side * (HIGHWAY_HALF_WIDTH + 4.0)), Vector3(16, 3, 3), color)
-	# Frame and lamps only up close; the plasma contour reads from far out.
-	sight_ranges.register(gate, sight_ranges.RING_DETAIL)
-	if entry != null:
-		for part in gate.get_children():
-			if part is MeshInstance3D and part.material_override == entry.plasma[1]:
-				sight_ranges.register(part, sight_ranges.RING_CONTOUR)
-	if caption.is_empty():
-		return
-	var signpost := Label3D.new()
-	gate.add_child(signpost)
-	signpost.position = Vector3(6, 14, 0)
-	signpost.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	signpost.pixel_size = 0.32
-	signpost.font_size = 36
-	signpost.modulate = color
-	signpost.no_depth_test = true
-	signpost.text = caption
-	signpost.visible = not mouse_flight
-
-func add_ring_plasma(gate: Node3D, mesh: TorusMesh, color: Color, glow: float) -> ShaderMaterial:
-	var material := ShaderMaterial.new()
-	material.shader = preload("res://highway_plasma.gdshader")
-	material.set_shader_parameter("plasma_color", color)
-	material.set_shader_parameter("glow", glow)
-	var ring := MeshInstance3D.new()
-	ring.mesh = mesh
-	ring.material_override = material
-	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	gate.add_child(ring)
-	ring.rotation.z = PI / 2.0
-	return material
+# Sign caption of one carriageway's ring number `index` of `intervals`: the
+# entry ring names the destination ahead, the far ring names the stop beside
+# it, the middle rings stay unlabeled.
+func ring_caption(leg: int, index: int, intervals: int) -> String:
+	if index == 0:
+		return legs[leg].to
+	if index == intervals:
+		return legs[leg].from
+	return ""
 
 func clear_highway_flash() -> void:
 	if highway_flash != null and highway_flash.is_valid():
@@ -779,6 +868,23 @@ func clear_highway_flash() -> void:
 	if flashing_ring != null:
 		flashing_ring.set_pulse(0.0)
 	flashing_ring = null
+
+func flash_crossed_ring(before: Vector3, after: Vector3) -> void:
+	var motion := after - before
+	if motion.is_zero_approx():
+		return
+	var reach_sq := pow(RING_RADIUS + motion.length(), 2)
+	for ring in highway_rings:
+		if before.distance_squared_to(ring.position) > reach_sq:
+			continue
+		var axis := lane_heading(ring.leg)
+		var start := (before - ring.position).dot(axis)
+		var finish := (after - ring.position).dot(axis)
+		if (start < 0.0 and finish >= 0.0) or (start > 0.0 and finish <= 0.0):
+			var crossing := before.lerp(after, start / (start - finish))
+			if crossing.distance_to(ring.position) + beam_m * 0.5 <= RING_RADIUS:
+				flash_highway_ring(ring)
+				return
 
 func flash_highway_ring(ring: HighwayRing) -> void:
 	clear_highway_flash()
@@ -788,13 +894,16 @@ func flash_highway_ring(ring: HighwayRing) -> void:
 	highway_flash.tween_method(ring.set_pulse, 1.0, 0.0, HIGHWAY_FLASH_SECONDS).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 
 func build_launch_guides() -> void:
-	# World-space marks give the pilot a fixed reference from the berth to the first gate.
-	for distance in range(18, int(LAUNCH_GATE_OFFSET), 18):
+	# World-space marks give the pilot a fixed reference from the berth to the
+	# first gate, funnelled into the departure carriageway beside the axis.
+	var axis := lane_axis(departure_leg(level.stops[port_index].id))
+	var right := axis.cross(Vector3.UP)
+	for distance in range(18, int(gate_offset_for_stop(port_index)), 18):
 		for side in [-1, 1]:
-			var tip := block(self, START + Vector3(side * 20.0, -2.0, -distance),
+			var tip := block(self, port_position() + axis * distance + right * (HIGHWAY_LANE_OFFSET + side * 20.0) + Vector3.DOWN * 2.0,
 				Vector3(14, 0.7, 2.4), Color("#62dfc6"))
 			(tip.material_override as StandardMaterial3D).shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-			tip.rotation.y = -side * 0.62
+			tip.rotation.y = atan2(-axis.x, -axis.z) - side * 0.62
 
 func update_foreground_visibility() -> void:
 	var probe := ship.global_position + Vector3.UP * 0.45
@@ -860,44 +969,56 @@ func build_port() -> void:
 		ship_light(dock, tug_point + Vector3(6, 5.6, 0), Vector3(2, 0.4, 14), Color.GOLD)
 
 func build_sandbox_landmarks() -> void:
-	asteroid_station = stop_position(2)
+	asteroid_station = stop_position(asteroid_station_index)
 	wreck_field = asteroid_station + Vector3(610, 0, 820)
 	build_test_range()
-	for stop in [1, 3, 4, 5]:
-		var position := stop_position(stop)
+	# Every relay and gate stop gets the generic station block; the far end of
+	# a closed link burns orange, the rest aquamarine.
+	for index in range(level.stops.size()):
+		var kind: int = level.stops[index].kind
+		if kind != StopDef.Kind.RELAY and kind != StopDef.Kind.GATE:
+			continue
+		var position := stop_position(index)
 		block(self, position, Vector3(76, 25, 30), Color("#42576d")).create_trimesh_collision()
-		var beacon := Color.AQUAMARINE if stop < 5 else Color.ORANGE
+		var beacon := Color.ORANGE if is_closed_link_end(index) else Color.AQUAMARINE
 		ship_light(self, position + Vector3.UP * 14, Vector3(60, 2, 6), beacon)
 		var signpost := Label3D.new()
 		add_child(signpost)
 		signpost.position = position + Vector3(0, 20, 38)
 		signpost.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 		signpost.pixel_size = 0.08
-		signpost.text = STOPS[stop]
+		signpost.text = STOPS[index]
 		signpost.visible = not mouse_flight
-	var rng := RandomNumberGenerator.new()
-	rng.seed = 541
+	# The scatter stream: seeded by the level's first field. The grid rocks
+	# and the wreck-field chunks below draw from it in data order.
+	var rng := FieldBuilder.scatter_rng(level)
 	build_asteroid(asteroid_station + Vector3(150, 0, 305), 50.0, false, 1.6)
 	build_asteroid(asteroid_station + Vector3(380, 0, -260), 34.0, false, 0.4)
-	for row in range(4):
-		for column in range(6):
-			var scatter := Vector3((column - 2.5) * 53.0, 0, 160.0 + row * 55.0)
-			scatter += Vector3(rng.randf_range(-4, 4), 0, rng.randf_range(-4, 4))
-			build_asteroid(asteroid_station + Vector3(720, 0, 100) + scatter,
-				rng.randf_range(3.0, 8.0), true, rng.randf_range(0, TAU))
+	for def in level.fields:
+		FieldBuilder.build(self, def, rng)
 	for index in range(3):
 		build_asteroid(dock.position + Vector3(-480 - index * 36, 0, -105.0 - 20.0 * index),
 			5.0 + index * 1.5, true, 0.7 * index)
 	block(self, asteroid_station + Vector3.UP * 1.1 * zoom, Vector3(8, 3, 5) * zoom, Color.STEEL_BLUE).create_trimesh_collision()
-	block(self, asteroid_station + Vector3(0, 3.0, 0) * zoom, Vector3(2, 1, 4) * zoom, Color.AQUAMARINE)
+	add_gravity_mark(block(self, asteroid_station + Vector3(0, 3.0, 0) * zoom, Vector3(2, 1, 4) * zoom, Color.AQUAMARINE), GRAVITY_MARK_RANGE)
 	for index in range(12):
 		var scatter := Vector3(rng.randf_range(-11, 11), rng.randf_range(-1, 1), rng.randf_range(-12, 12))
 		var size := rng.randf_range(0.65, 3)
 		var wreck := block(self, wreck_field + scatter * zoom, Vector3(size * 0.65, 0.35, size * 1.6) * zoom, Color("#94684e"))
 		wreck.rotate_y(rng.randf_range(0.0, TAU))
+		# Every wreck chunk is its own mass on the near sensor; only the field's
+		# centre used to be marked, so chunks right beside the pilot stayed silent.
+		add_gravity_mark(wreck, GRAVITY_MARK_RANGE)
+
+func is_closed_link_end(index: int) -> bool:
+	var id: String = level.stops[index].id
+	for link in level.links:
+		if link.closed and link.b == id:
+			return true
+	return false
 
 func build_test_range() -> void:
-	var start := stop_position(TEST_HUB)
+	var start := stop_position(test_hub_index)
 	build_test_buoy(start, "A · Start")
 	build_test_buoy(start + TEST_BUOY_OFFSET, "B · Wendepunkt")
 	var across := TEST_BUOY_OFFSET.normalized().cross(Vector3.UP)
@@ -965,40 +1086,147 @@ func build_asteroid(at: Vector3, radius: float, moving: bool, bearing: float) ->
 			Vector3(radius * 0.42, radius * 0.07, radius * 0.22), Color("#543e34"))
 		foreground_meshes.append(facet)
 
-func stop_position(stop: int) -> Vector3:
-	return START + STOP_OFFSETS[stop]
+func stop_position(index: int) -> Vector3:
+	return station_positions[index]
+
+# Named lookup: the world position of the stop with this id.
+func stop(id: String) -> Vector3:
+	return stop_position(stops_by_id[id])
+
+func stop_of_kind(kind: int) -> int:
+	for index in range(level.stops.size()):
+		if level.stops[index].kind == kind:
+			return index
+	return -1
+
+func port_position() -> Vector3:
+	return stop_position(port_index)
+
+func relay_position() -> Vector3:
+	return stop_position(relay_index)
+
+func test_buoy_position() -> Vector3:
+	return stop_position(test_hub_index) + TEST_BUOY_OFFSET
+
+# World position of a landmark def: its anchor stop plus the offset, or the
+# absolute anchor position when no stop is named.
+func landmark_position(def) -> Vector3:
+	if def.anchor != "":
+		return stop(def.anchor) + def.offset
+	return def.anchor_pos + def.offset
+
+# World position of a field def's anchor.
+func field_anchor(def) -> Vector3:
+	if def.anchor != "":
+		return stop(def.anchor)
+	return def.anchor_pos
+
+# Entry point and lane direction of a link named "a>b": [entry, direction].
+func link_lane(link_spec: String) -> Array:
+	var parts := link_spec.split(">")
+	if parts.size() != 2:
+		return []
+	for index in range(legs.size()):
+		if legs[index].from == parts[0] and legs[index].to == parts[1]:
+			var entry := lane_entry(index)
+			return [entry, entry.direction_to(lane_entry(legs[index].opposite))]
+	return []
+
+# The legs of all open links, in data order: a two-way link contributes its
+# forward and backward leg, a one-way link its single leg.
+func build_legs() -> Array[Leg]:
+	var result: Array[Leg] = []
+	for link_index in range(level.links.size()):
+		var link := level.links[link_index]
+		if link.closed or level.stop_index(link.a) < 0 or level.stop_index(link.b) < 0:
+			continue
+		var forward := Leg.new()
+		forward.link_index = link_index
+		forward.from = link.a
+		forward.to = link.b
+		result.append(forward)
+		if not link.one_way:
+			var backward := Leg.new()
+			backward.link_index = link_index
+			backward.from = link.b
+			backward.to = link.a
+			result.append(backward)
+	# Legs of one link are adjacent: they are each other's opposite.
+	for index in range(result.size()):
+		result[index].opposite = -1
+	for index in range(result.size() - 1):
+		if result[index + 1].link_index == result[index].link_index:
+			result[index].opposite = index + 1
+			result[index + 1].opposite = index
+	return result
+
+# The first leg leaving a stop — the port's departure highway.
+func departure_leg(from_id: String) -> int:
+	for index in range(legs.size()):
+		if legs[index].from == from_id:
+			return index
+	return -1
 
 func lane_stop(entry: int) -> int:
-	# Each link has two numbered entries, one at either end.
-	var link := HIGHWAYS[entry >> 1]
-	return link.x if entry % 2 == 0 else link.y
+	# The stop this carriageway starts from.
+	return stops_by_id[legs[entry].from]
+
+func gate_offset_for_stop(index: int) -> float:
+	var def: StopDef = level.stops[index]
+	return def.gate_offset if def.gate_offset > 0.0 else GATE_OFFSET
+
+func gate_offset_for_link(link_index: int, stop_index: int) -> float:
+	var link = level.links[link_index]
+	return link.gate_offset if link.gate_offset > 0.0 else gate_offset_for_stop(stop_index)
+
+func gate_offset_for(entry: int) -> float:
+	return gate_offset_for_link(legs[entry].link_index, lane_stop(entry))
+
+# Axis of travel for a leg: the route direction from its stop to the far one.
+func lane_axis(leg: int) -> Vector3:
+	return stop_position(lane_stop(leg)).direction_to(stop(legs[leg].to))
+
+# Right of travel: the carriageway of this direction sits beside the route
+# axis (right-hand traffic), so oncoming ships pass on their own lane.
+func lane_carriageway_side(leg: int) -> Vector3:
+	return lane_axis(leg).cross(Vector3.UP) * HIGHWAY_LANE_OFFSET
 
 func lane_entry(entry: int) -> Vector3:
-	var stop := lane_stop(entry)
-	var position := stop_position(stop)
-	var gate_offset := LAUNCH_GATE_OFFSET if entry == 0 else GATE_OFFSET
-	if stop == TEST_HUB:
-		gate_offset = TEST_GATE_OFFSET
-	return position + position.direction_to(stop_position(lane_stop(entry ^ 1))) * gate_offset
+	return stop_position(lane_stop(entry)) + lane_axis(entry) * gate_offset_for(entry) + lane_carriageway_side(entry)
+
+# Exit gate of a leg: the far end of its own carriageway, sitting between the
+# far stop and the route (not mirrored past it).
+func lane_exit(leg: int) -> Vector3:
+	var far: int = stops_by_id[legs[leg].to]
+	var opposite: int = legs[leg].opposite
+	var axis: Vector3 = lane_axis(opposite) if opposite >= 0 else -lane_axis(leg)
+	return stop_position(far) + axis * gate_offset_for_link(legs[leg].link_index, far) + lane_carriageway_side(leg)
 
 func lane_heading(leg: int) -> Vector3:
-	return lane_entry(leg).direction_to(lane_entry(leg ^ 1))
+	return lane_axis(leg)
+
+func add_gravity_mark(node: Node3D, range_m: float, hazard := 0.0) -> void:
+	gravity_marks.append({"node": node, "range": range_m, "hazard": hazard})
+	gravity_version += 1
 
 func inside_highway_ring(ring: HighwayRing) -> bool:
-	var heading := lane_heading(ring.lane * 2)
+	var heading := lane_heading(ring.leg)
 	var approach := ship.position - ring.position
 	var along := approach.dot(heading)
 	var across := approach - heading * along
-	return absf(along) <= GATE_ACTIVATION_DISTANCE and across.length() + beam_m * 0.5 <= HIGHWAY_HALF_WIDTH
+	# Lane-local: a ring captures only on its own carriageway, never across
+	# the median where a parallel leg's ring may reach first.
+	return absf(along) <= GATE_ACTIVATION_DISTANCE and within_lane(across.length())
+
+func within_lane(across: float) -> bool:
+	return across + beam_m * 0.5 <= HIGHWAY_LANE_HALF
 
 func ring_leg(ring: HighwayRing, direction: Vector3) -> int:
-	var forward_leg := ring.lane * 2
-	var dot := direction.dot(lane_heading(forward_leg))
-	if absf(dot) < HIGHWAY_ENTRY_ALIGNMENT:
+	# One-way carriageways: only a matching heading joins the flow; for the
+	# opposite direction the pilot crosses to the other carriageway.
+	if direction.dot(lane_heading(ring.leg)) < HIGHWAY_ENTRY_ALIGNMENT:
 		return -1
-	if dot >= 0.0:
-		return forward_leg if ring.progress < 1.0 else -1
-	return forward_leg ^ 1 if ring.progress > 0.0 else -1
+	return ring.leg
 
 func nearest_ring() -> int:
 	var closest := -1
@@ -1012,12 +1240,19 @@ func nearest_ring() -> int:
 
 func highway_entry_ring() -> HighwayRing:
 	var closest_distance := INF
+	var best_across := INF
 	var result: HighwayRing
 	for ring in highway_rings:
 		if not inside_highway_ring(ring) or ring_leg(ring, -ship.basis.z) < 0:
 			continue
+		# At hubs several lanes run almost parallel: the ring whose own
+		# carriageway the ship stands closest to wins, not the nearest gate.
+		var heading := lane_heading(ring.leg)
+		var approach := ship.position - ring.position
+		var across := (approach - heading * approach.dot(heading)).length()
 		var distance := ship.position.distance_squared_to(ring.position)
-		if distance < closest_distance:
+		if across < best_across or (across <= best_across + 0.01 and distance < closest_distance):
+			best_across = across
 			closest_distance = distance
 			result = ring
 	return result
@@ -1131,11 +1366,11 @@ func advance_flight(dt: float, translation: Vector2, braking := false, turn_limi
 		cruise_braking = false
 		refresh_mode_button()
 		lane_speed = maxf(velocity.dot(lane_heading(active_leg)), 0.0)
-	var exit := lane_entry(active_leg ^ 1)
+	var exit := lane_exit(active_leg)
 	var forward := lane_heading(active_leg)
 	var remaining := (exit - ship.position).dot(forward)
 	var lateral_offset := ship.position - (exit - forward * remaining)
-	if remaining <= 0.0 or lateral_offset.length() > HIGHWAY_HALF_WIDTH:
+	if remaining <= 0.0 or not within_lane(lateral_offset.length()):
 		active_leg = -1
 		highway_sync_remaining = 0.0
 		velocity = velocity.limit_length(highway_exit_speed())
@@ -1166,19 +1401,22 @@ func draw_overview_markers() -> void:
 	controls.draw_colored_polygon(PackedVector2Array([player_pixel + nose * 10.0,
 		player_pixel - nose * 6.0 + wing, player_pixel - nose * 6.0 - wing]), Color.WHITE)
 	if overview_selected:
-		for lane in range(HIGHWAYS.size()):
-			var start := camera.unproject_position(lane_entry(lane * 2))
-			var finish := camera.unproject_position(lane_entry(lane * 2 + 1))
-			var highlighted := active_leg >= 0 and (active_leg >> 1) == lane
+		for leg in range(legs.size()):
+			var start := camera.unproject_position(lane_entry(leg))
+			var finish := camera.unproject_position(lane_exit(leg))
+			var highlighted: bool = active_leg == leg
 			var lane_color := Color(0.30, 0.88, 0.85, 0.95 if highlighted else 0.62)
 			controls.draw_line(start, finish, lane_color, 2.0, true)
 		for ring in highway_rings:
 			var point := camera.unproject_position(ring.position)
 			if screen.has_point(point):
 				controls.draw_arc(point, 3.2, 0.0, TAU, 12, Color.SKY_BLUE, 1.3, true)
-		var depot := camera.unproject_position(stop_position(4))
-		var east_gate := camera.unproject_position(stop_position(5))
-		controls.draw_dashed_line(depot, east_gate, Color.SANDY_BROWN, 1.6, 8.0, true, true)
+		# Closed links: a dashed, out-of-service connection between their stops.
+		for link in level.links:
+			if link.closed:
+				var closed_from := camera.unproject_position(stop(link.a))
+				var closed_to := camera.unproject_position(stop(link.b))
+				controls.draw_dashed_line(closed_from, closed_to, Color.SANDY_BROWN, 1.6, 8.0, true, true)
 		var wreck := camera.unproject_position(wreck_field)
 		controls.draw_circle(wreck, 22.0, Color(0.8, 0.53, 0.22, 0.15), true, -1.0, true)
 	if overview_selected and not pilot_hud.destination_name.is_empty():
@@ -1201,8 +1439,8 @@ func sector_map_sites() -> Array[Dictionary]:
 	var points: Array[Vector3] = []
 	for stop in range(STOPS.size()):
 		points.append(stop_position(stop))
-	points.append_array([wreck_field, relay_run.landmark, relay_run.waystation, stop_position(TEST_HUB) + TEST_BUOY_OFFSET, enemy.position])
-	var labels := STOPS + ["Wrackfeld", "Kreuzerwrack", relay_run.WAYSTATION_NAME, "Boje B", "Konvoi"]
+	points.append_array([wreck_field, relay_run.landmark, relay_run.waystation, test_buoy_position(), enemy.position])
+	var labels := STOPS + ["Wrackfeld", relay_run.wreck_name, relay_run.waystation_name, "Boje B", "Konvoi"]
 	var drawn_labels: Array[Vector2] = []
 	for index in range(points.size()):
 		if index == points.size() - 1 and not combat_active():
@@ -1263,8 +1501,8 @@ func clear_map_waypoint() -> void:
 	map_waypoint_body = null
 
 func update_freighter(dt: float, offset: Vector3) -> void:
-	var convoy_track := [stop_position(1) + Vector3(150, 0, 145),
-		stop_position(2) + Vector3(-175, 0, -150), stop_position(1) + Vector3(-145, 0, 155),
+	var convoy_track := [relay_position() + Vector3(150, 0, 145),
+		asteroid_station + Vector3(-175, 0, -150), relay_position() + Vector3(-145, 0, 155),
 		dock.position + Vector3(145, 0, -420)]
 	if enemy.position.distance_to(convoy_track[convoy_leg]) < 22.0:
 		convoy_leg = (convoy_leg + 1) % convoy_track.size()
@@ -1291,6 +1529,13 @@ func reset_level() -> void:
 	update_boost_display()
 	encounter_finished = false
 	repair_credit = 0.0
+	kill_credit = 0
+	bounty_flash = 0.0
+	camera_kick = Vector3.ZERO
+	for item in fx_items:
+		if is_instance_valid(item.node):
+			item.node.queue_free()
+	fx_items.clear()
 	route = Route.HIGHWAY
 	dock_ship()
 	convoy_attacked = false
@@ -1314,7 +1559,7 @@ func reset_level() -> void:
 	super()
 	maneuver_timer = 5.0
 	enemy.position = dock.position + Vector3(145, 0, -570)
-	escape_point = stop_position(1) + Vector3(150, 0, 145)
+	escape_point = relay_position() + Vector3(150, 0, 145)
 	enemy.look_at(escape_point)
 	escort.position = formation_point()
 	escort.rotation = enemy.rotation
@@ -1346,14 +1591,99 @@ func register_hit(target: Node3D, start: Vector3, end: Vector3) -> void:
 	super(target, start, end)
 
 func damage_target(target: Node3D) -> void:
-	if target != escort:
-		super(target)
+	if target == escort:
+		escort_hp = maxi(0, escort_hp - GUN_DAMAGE)
+		if escort_hp == 0:
+			escort.hide()
+			escort.collision_layer = 0
+			escort.collision_mask = 0
 		return
-	escort_hp = maxi(0, escort_hp - GUN_DAMAGE)
-	if escort_hp == 0:
-		escort.hide()
-		escort.collision_layer = 0
-		escort.collision_mask = 0
+	super(target)
+	if target == enemy and enemy_hp <= 0:
+		# The freighter burns: bounty, boom, debris and a camera punch.
+		kill_credit += BOUNTY_REWARD
+		bounty_flash = BOUNTY_FLASH_SECONDS
+		explode_ship(enemy, opponent)
+		camera_kick += Vector3(randf_range(-2.0, 2.0), randf_range(-2.0, 2.0), 0.0) * 4.0
+	elif target == ship:
+		# Every hull hit kicks the camera; a killing blow breaks the hull up too.
+		camera_kick += Vector3(randf_range(-1.5, 1.5), randf_range(-1.5, 1.5), 0.0) * 5.0
+		if player_hp <= 0:
+			explode_ship(ship, hull)
+
+# Burning wreck: a bright core burst, a shockwave ring across the flight plane
+# and tumbling debris that fades out. All pieces live in fx_items.
+func explode_ship(body: Node3D, platform: Dictionary) -> void:
+	boom_player.play()
+	var at := body.position
+	var core := block(self, at, Vector3.ONE, Color("#ffd27a"))
+	(core.material_override as StandardMaterial3D).shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	(core.material_override as StandardMaterial3D).transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	core.rotation_degrees.x = -90.0
+	fx_items.append({"node": core, "age": 0.0, "life": 0.4, "max_scale": float(platform.length) * 5.5})
+	var wave := MeshInstance3D.new()
+	wave.mesh = HighwayBuilder.ring_mesh(0.85, 1.4)
+	var wave_material := StandardMaterial3D.new()
+	wave_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	wave_material.albedo_color = Color("#9fd8ff")
+	wave_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	wave.material_override = wave_material
+	add_child(wave)
+	wave.global_position = at + Vector3.UP * 1.2
+	wave.rotation.z = PI / 2.0
+	fx_items.append({"node": wave, "age": 0.0, "life": 0.7, "max_scale": float(platform.length) * 9.0})
+	for i in range(14):
+		var piece := block(self, at, Vector3.ONE * randf_range(0.16, 0.5) * zoom,
+			Color("#c9cccf") if i % 3 else Color("#e2905a"))
+		piece.material_override.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		var direction := Vector3(randf_range(-1.0, 1.0), randf_range(0.0, 0.45), randf_range(-1.0, 1.0)).normalized()
+		fx_items.append({"node": piece, "vel": direction * randf_range(3.0, 8.0) * zoom,
+			"spin": Vector3(randf_range(-4.0, 4.0), randf_range(-4.0, 4.0), randf_range(-4.0, 4.0)),
+			"age": 0.0, "life": 1.4, "fade_at": 0.65})
+
+func update_fx(dt: float) -> void:
+	for i in range(fx_items.size() - 1, -1, -1):
+		var item: Dictionary = fx_items[i]
+		var node: Node3D = item.node
+		if not is_instance_valid(node):
+			fx_items.remove_at(i)
+			continue
+		item.age = float(item.age) + dt
+		var age: float = item.age
+		var material: StandardMaterial3D = node.material_override
+		if item.has("vel"):
+			node.position += item.vel * dt
+			item.vel = item.vel * maxf(0.0, 1.0 - 2.6 * dt)
+			node.rotation += item.spin * dt
+			if age > float(item.fade_at):
+				material.albedo_color.a = clampf(1.0 - (age - float(item.fade_at)) / (float(item.life) - float(item.fade_at)), 0.0, 1.0)
+		else:
+			var progress := age / float(item.life)
+			node.scale = Vector3.ONE * maxf(float(item.max_scale) * progress * progress, 1.0)
+			material.albedo_color.a = maxf(0.0, 1.0 - progress)
+		if age >= float(item.life):
+			fx_items.remove_at(i)
+			node.queue_free()
+
+func explosion_sound() -> AudioStreamWAV:
+	# A 0.5 s sub-boom: pitch sweeps down, a crack of noise rides on top.
+	var pcm := PackedByteArray()
+	var sample_rate := 22050
+	pcm.resize(sample_rate)  # half a second of mono 16-bit
+	var phase := 0.0
+	for i in range(pcm.size() / 2):
+		var t := float(i) / sample_rate
+		var frequency := lerpf(160.0, 36.0, minf(t * 2.0, 1.0))
+		phase += TAU * frequency / sample_rate
+		var envelope := minf(t * 60.0, 1.0) * exp(-5.5 * t)
+		var body := sin(phase) + 0.35 * sin(phase * 2.01)
+		var noise := randf_range(-1.0, 1.0) * 0.4 * exp(-18.0 * t)
+		pcm.encode_s16(i * 2, roundi((body * 0.7 + noise) * envelope * 13000))
+	var sound := AudioStreamWAV.new()
+	sound.format = AudioStreamWAV.FORMAT_16_BITS
+	sound.mix_rate = sample_rate
+	sound.data = pcm
+	return sound
 
 func update_pilot(dt: float) -> void:
 	super(dt)
@@ -1417,6 +1747,7 @@ func fire() -> void:
 		super()
 
 func update_level(dt: float) -> void:
+	update_fx(dt)
 	if not standby and not needs_calibration:
 		for rock in movable_rocks:
 			impacts.move(rock, dt)
@@ -1455,7 +1786,11 @@ func update_level(dt: float) -> void:
 				escort.collision_mask = 0
 			else:
 				escort_turn = steer_ship(escort, fighter, escort_turn, dt, course.normalized(), course.normalized() * float(fighter.cruise))
-		status.text = "Freier Flug  ·  %s  ·  Hülle %d/%d" % ["Konvoi entkommen" if escaped else "Frachter zerstört", player_hp, MAX_HP]
+		if bounty_flash > 0.0:
+			status.text = "Frachter zerstört  ·  Beute +%d  ·  Hülle %d/%d" % [kill_credit, player_hp, MAX_HP]
+			bounty_flash = maxf(0.0, bounty_flash - dt)
+		else:
+			status.text = "Freier Flug  ·  %s  ·  Hülle %d/%d" % ["Konvoi entkommen" if escaped else "Frachter zerstört", player_hp, MAX_HP]
 		mission_hint.text = combat_hint()
 		telemetry.text = ""
 	update_navigation(dt)
@@ -1467,17 +1802,23 @@ func refresh_dock_buttons() -> void:
 	vent_button.visible = not docked
 	mode_button.visible = active_leg < 0
 	boost_button.visible = not docked and active_leg < 0
-	collision_lab_button.visible = not docked and active_leg < 0 and ship.position.distance_squared_to(stop_position(TEST_HUB)) <= 850.0 ** 2
+	collision_lab_button.visible = not docked and active_leg < 0 and ship.position.distance_squared_to(stop_position(test_hub_index)) <= 850.0 ** 2
 
 func update_navigation(dt: float) -> void:
 	controls.queue_redraw()
 	if docked:
-		status.text = "%s  ·  %s  ·  %.0f m" % ["Solarhafen · Innendock" if fits_berth(INNER_SHIP_LIMIT) else "Solarhafen · Außenanleger", hull.name, hull.length]
+		if kill_credit > 0:
+			# Bounty pays for repairs: fold it into the repair account.
+			repair_credit += float(kill_credit)
+			status.text = "%s  ·  Beute +%d  ·  %s  ·  %.0f m" % ["Solarhafen · Innendock" if fits_berth(INNER_SHIP_LIMIT) else "Solarhafen · Außenanleger", kill_credit, hull.name, hull.length]
+			kill_credit = 0
+		else:
+			status.text = "%s  ·  %s  ·  %.0f m" % ["Solarhafen · Innendock" if fits_berth(INNER_SHIP_LIMIT) else "Solarhafen · Außenanleger", hull.name, hull.length]
 		repair_credit += 18.0 * dt
 		player_hp = mini(MAX_HP, player_hp + floori(repair_credit))
 		repair_credit = fmod(repair_credit, 1.0)
 		mission_hint.text = "X Abdocken · W zum grünen Ring · F einfädeln" if mouse_flight else "Abdocken und den grünen Baken zum Highway folgen"
-		pilot_hud.destination = lane_entry(0)
+		pilot_hud.destination = lane_entry(departure_leg(level.stops[port_index].id))
 		pilot_hud.destination_name = "Ring zur Relaisstation"
 		pilot_hud.navigation_note = "Abdocken · X" if mouse_flight else "Abdocken"
 		pilot_hud.mode = "ANGEDOCKT"
@@ -1490,13 +1831,15 @@ func update_navigation(dt: float) -> void:
 	var ready_ring := highway_entry_ring() if active_leg < 0 else null
 	var ring := ready_ring if ready_ring != null else highway_rings[nearest_ring()]
 	var aimed_leg := ring_leg(ring, -ship.basis.z)
-	var fallback_leg := ring.lane * 2 + (1 if ring.progress >= 1.0 else 0)
+	var fallback_leg := ring.leg
 	var leg := active_leg if active_leg >= 0 else (aimed_leg if aimed_leg >= 0 else fallback_leg)
-	var next := lane_stop(leg ^ 1)
-	var waypoint := ring.position if active_leg < 0 else lane_entry(leg ^ 1)
+	var opposite: int = legs[leg].opposite
+	var next: int = lane_stop(opposite) if opposite >= 0 else stops_by_id[legs[leg].to]
+	var waypoint := ring.position if active_leg < 0 else lane_exit(leg)
+	# The Route enum addresses this sector's stops by id.
 	var destination: Vector3 = [waypoint, assigned_berth(), asteroid_station, wreck_field,
-		relay_run.approach_point, stop_position(4), stop_position(3), stop_position(5), enemy.position,
-		stop_position(TEST_HUB) + TEST_BUOY_OFFSET][route]
+		relay_run.approach_point, stop("Kühlmitteldepot"), stop("Sprungtor Nord"), stop("Sperrtor Ost"),
+		enemy.position, test_buoy_position()][route]
 	var label: String = ["Plasmaring · Richtung %s" % STOPS[next],
 		"Solarhafen · Innendock" if fits_berth(INNER_SHIP_LIMIT) else "Solarhafen · Außenanleger",
 		"Asteroidenstation", "Scannerkontakt · Wrackfeld", "Relaisstation · Anflugbake", "Kühlmitteldepot",
@@ -1537,7 +1880,7 @@ func update_navigation(dt: float) -> void:
 		elif route == Route.HIGHWAY:
 			if inside_highway_ring(ring):
 				mission_hint.text = "Bug entlang des Highways ausrichten"
-			elif ring.lane == 0 and ring.progress == 0.0:
+			elif ring.leg == 0 and ring.progress == 0.0:
 				mission_hint.text = "W bis zum Plasmaring · Ausrichten · F"
 	if not telemetry.text.is_empty():
 		telemetry.text += "\n"
@@ -1571,9 +1914,9 @@ func update_navigation(dt: float) -> void:
 	# Off the highway only: the quiet highway stretch gets no new text.
 	if active_leg < 0 and relay_run.waystation_on_sensor(ship.position):
 		var station_range := ship.position.distance_to(relay_run.waystation)
-		telemetry.text += "\nSensorkontakt · %s %.1f km" % [relay_run.WAYSTATION_NAME, station_range / 1000.0]
+		telemetry.text += "\nSensorkontakt · %s %.1f km" % [relay_run.waystation_name, station_range / 1000.0]
 		if pilot_hud.navigation_note.is_empty():
-			pilot_hud.navigation_note = "%s · %.1f km" % [relay_run.WAYSTATION_NAME, station_range / 1000.0]
+			pilot_hud.navigation_note = "%s · %.1f km" % [relay_run.waystation_name, station_range / 1000.0]
 	pilot_hud.mode ="HIGHWAY" if active_leg >= 0 else mode.to_upper()
 	if mouse_flight and active_leg < 0 and route != Route.TEST_BUOY:
 		status.text = "SONNENSAUM · %s" % ("FREIFLUG" if not convoy_attacked else "GEFECHT")
@@ -1595,3 +1938,6 @@ func targets() -> Array[Node3D]:
 
 func target_name(target: Node3D) -> String:
 	return "Begleitjäger" if target == escort else "Frachter"
+
+func is_hostile(target: Node3D) -> bool:
+	return target != null and target != escort

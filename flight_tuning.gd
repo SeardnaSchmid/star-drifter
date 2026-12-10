@@ -14,6 +14,8 @@ const PARAMETERS := [
 	{"id": "boost", "key": 0, "label": "Nachbrenner-Tempo", "unit": "m/s", "min": 2.0, "max": 410.0, "step": 5.0},
 	{"id": "zoom_near", "key": 0, "label": "Flugzoom · Nahgrenze", "unit": "m", "min": 60.0, "max": 4000.0, "step": 25.0},
 	{"id": "zoom_far", "key": 0, "label": "Flugzoom · Ferngrenze", "unit": "m", "min": 60.0, "max": 4000.0, "step": 25.0},
+	{"id": "radar", "key": 0, "label": "Radar-Ring", "unit": "%", "min": 15.0, "max": 50.0, "step": 1.0},
+	{"id": "scan", "key": 0, "label": "Radar-Puls", "unit": "Hz", "min": 15.0, "max": 60.0, "step": 1.0},
 	{"id": "thrust_view", "key": 0, "label": "Düsenanzeige", "unit": "", "min": 0.0, "max": 1.0, "step": 1.0,
 		"choices": ["Eingabe", "Echter Schub"]},
 ]

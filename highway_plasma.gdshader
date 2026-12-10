@@ -29,7 +29,7 @@ void fragment() {
 	vec3 plasma = mix(plasma_color.rgb, vec3(0.80, 0.97, 1.0), sparks * 0.68);
 	plasma = mix(plasma, vec3(0.78, 0.72, 1.0), flare * 0.45);
 	plasma += vec3(1.0, 0.98, 1.0) * pearl * (0.25 + 1.95 * flare);
-	ALBEDO = mix(plasma, vec3(0.87, 0.98, 1.0), entry_pulse);
-	ALPHA = sight * min(1.0, glow * (0.55 + 5.0 * entry_pulse + 1.85 * flare) * mix(0.46, 0.95, max(currents, pearl))
+	ALBEDO = mix(plasma, vec3(1.5, 2.4, 3.0), entry_pulse);
+	ALPHA = sight * min(1.0, glow * (0.55 + 14.0 * entry_pulse + 1.45 * flare) * mix(0.46, 0.95, max(currents, pearl))
 		* (0.25 + 0.75 * facing));
 }

@@ -38,6 +38,11 @@ var nebula_best := 0.0
 var ship_screen_y: Array[float] = []
 var lane_leg := -1
 var lane_started := 0.0
+var start_lane := -1
+# Departure-lane frame: axis runs port -> relay, right is its starboard side.
+# The pilot flies in this frame; nothing assumes a due-north lane any more.
+var dep_axis := Vector3(0, 0, -1)
+var dep_right := Vector3(1, 0, 0)
 var lane_entered := INF
 var convoy_reached: Array[int] = []
 
@@ -58,6 +63,8 @@ func _ready() -> void:
 			trial = argument.trim_prefix("--trial=")
 		if argument.begins_with("--undock="):
 			undock_at = float(argument.trim_prefix("--undock="))
+		if argument.begins_with("--lane="):
+			start_lane = int(argument.trim_prefix("--lane="))
 	if trial == "L":
 		TIMEOUT = 2700.0
 	super()
@@ -70,8 +77,19 @@ func _ready() -> void:
 	report("tuning_reference", {"values": tuning_panel.values,
 		"brake_decel": brake_decel(), "thrust_accel": thrust_n / mass_kg})
 	restart()
+	# Reference flights measure the travel camera; a saved profile with the
+	# top-down view on would silently disable it (blend stays 0).
+	highway_view.topdown = false
+	dep_axis = lane_axis(departure_leg(level.stops[port_index].id))
+	dep_right = dep_axis.cross(Vector3.UP)
 	clock = 0.0
+	lane_leg = start_lane
 	lane_side = relay_run.traffic_lane_side(ship.position)
+
+# Offset authored in the old due-north frame (x east of the lane, -z ahead
+# of it) placed into the departure-lane frame.
+func frame_offset(offset: Vector3) -> Vector3:
+	return dep_right * offset.x - dep_axis * offset.z
 
 func brake_decel() -> float:
 	return reverse_force_n * brake_thrust_multiplier / (mass_kg + extra_mass())
@@ -164,17 +182,24 @@ func lead(target: Vector3) -> Vector3:
 	return ship.position + steer * maxf(300.0, to_target.length())
 
 func approach_relay() -> void:
-	# Pursue a carrot on the approach axis (beacon -> station) so the final
-	# metres stay a straight run instead of circling the beacon.
+	# Pursue a carrot ahead on the approach line so the final metres stay a
+	# straight run instead of circling the beacon. The gates are solid twin
+	# rings now: while gate planes still lie ahead (the exit gate's plane is
+	# 240 m before the beacon), track the west carriageway centre line so
+	# every plane is crossed inside its opening; past the exit gate, switch
+	# to the beacon line for the final sidestep onto the median.
 	var beacon: Vector3 = relay_run.approach_point
-	var carrot_z := maxf(ship.position.z - 140.0, beacon.z - 60.0)
-	aim = Vector3(beacon.x, 0.0, carrot_z)
-	if ship.position.z > beacon.z + 450.0:
-		aim = beacon
-	var distance := maxf(ship.position.z - beacon.z, absf(ship.position.x - beacon.x) * 0.5)
-	if ship.position.z < beacon.z - 20.0:
+	var rel := ship.position - beacon
+	var to_go := -rel.dot(dep_axis)
+	var across := rel.dot(dep_right)
+	var distance := maxf(to_go, absf(across) * 0.5)
+	if to_go < -20.0:
 		aim = beacon
 		distance = 0.0
+	elif to_go > 230.0:
+		aim = beacon - dep_axis * (to_go - 400.0) - dep_right * HIGHWAY_LANE_OFFSET
+	else:
+		aim = beacon
 	aim = lead(aim)
 	var allowed := sqrt(36.0 ** 2 + 2.0 * brake_decel() * 0.85 * maxf(0.0, distance - 14.0))
 	var speed := velocity.length()
@@ -206,15 +231,15 @@ func fly(_dt: float) -> void:
 		return
 	if docked and not undocked:
 		undocked = true
-		aim = START + Vector3(0, 0, -900)
+		aim = port_position() + dep_axis * 900.0
 		tap(KEY_X)
 		return
 	match trial:
 		"A_front":
-			aim = START + Vector3(0, 0, -900)
+			aim = port_position() + Vector3(0, 0, -900)
 			hold_speed(FRONT_SPEED)
 		"A_behind":
-			aim = START + Vector3(0, 0, -900)
+			aim = port_position() + Vector3(0, 0, -900)
 			var along := (relay_run.traffic.position - ship.position).dot(relay_run.traffic_heading)
 			var stern_clear := along - float(relay_run.traffic_hull.length) * 0.5 > beam_m * 0.5 + 25.0
 			var hold_back := length_m * 0.5 + float(relay_run.traffic_hull.beam) * 0.5 + 45.0
@@ -226,27 +251,31 @@ func fly(_dt: float) -> void:
 			highway_flight()
 
 func free_flight() -> void:
-	var ring_z := lane_entry(0).z
+	var dep := departure_leg(level.stops[port_index].id)
+	var port := port_position()
 	if phase == 0:
-		aim = START + Vector3(0, 0, -900)
+		# The dock exit heading is due north, the lane axis runs 16 deg west
+		# of north: holding the natural exit velocity carries the ship
+		# across the launch plane inside the departure opening (+55 m),
+		# where no lateral swing is achievable within the 190 m to the gate.
+		aim = port + Vector3(0, 0, -900)
 		hold(KEY_W, true)
-		if ship.position.z < START.z - 25.0:
+		if (ship.position - port).dot(dep_axis) > 25.0:
 			phase = 1
 	if phase == 1:
-		# Follow the amber free line: diagonal to x=-170, then north past the ring.
-		aim = lead(START + (Vector3(-170, 0, -175) if ship.position.x > -120.0 else Vector3(-170, 0, -470)))
+		aim = port + Vector3(0, 0, -900)
 		hold(KEY_W, true)
-		if ship.position.z < ring_z:
+		if (ship.position - lane_entry(dep)).dot(dep_axis) > 0.0:
 			tap(KEY_X)
 			phase = 2
 	if phase == 2:
-		aim = lead(START + Vector3(-170, 0, -900))
+		aim = lead(port + frame_offset(Vector3(-170, 0, -900)))
 		hold(KEY_W, true)
 		if cruise_enabled:
 			phase = 3
 	if phase == 3:
 		if trial == "D" and events.has("D_noticed") and not events.has("D_visited"):
-			aim = lead(relay_run.landmark + Vector3(-170, 0, -60))
+			aim = lead(relay_run.landmark + frame_offset(Vector3(-170, 0, -60)))
 			hold(KEY_W, true)
 			if not cruise_enabled and cruise_charge_remaining <= 0.0:
 				tap(KEY_X)
@@ -255,7 +284,13 @@ func free_flight() -> void:
 
 func highway_flight() -> void:
 	if phase == 0:
-		aim = START + Vector3(0, 0, -900)
+		# Twin lanes: thread the gate-plane crossing north of the port on
+		# the same course as the free flight (inside the carriageway lane
+		# tolerance, so the capture still applies), then hold the axis.
+		if (ship.position - lane_entry(departure_leg(level.stops[port_index].id))).dot(dep_axis) < 0.0:
+			aim = port_position() + Vector3(160, 0, -900)
+		else:
+			aim = ship.position + lane_axis(departure_leg(level.stops[port_index].id)) * 900.0
 		hold(KEY_W, true)
 		if highway_entry_ring() != null:
 			tap(KEY_F)
@@ -289,7 +324,7 @@ func script_side_look() -> void:
 		look_command = pointer_for_look(wrapf(bearing, -180.0, 180.0))
 	else:
 		if look_command != 0.0:
-			report("look_back", {"distance_to_exit": ship.position.distance_to(lane_entry(1))})
+			report("look_back", {"distance_to_exit": ship.position.distance_to(lane_exit(departure_leg(level.stops[port_index].id)))})
 		look_command = 0.0
 
 # --- Measurements ---------------------------------------------------------------------
@@ -316,7 +351,7 @@ func signal_in_view(emitter) -> bool:
 func log_player_collision(colliding: bool, impact_speed: float) -> void:
 	if colliding and not was_colliding:
 		collisions += 1
-		report("collision_%d" % collisions, {"speed": impact_speed, "x": ship.position.x, "z": ship.position.z})
+		report("collision_%d" % collisions, {"speed": impact_speed, "x": ship.position.x, "z": ship.position.z, "hit": impacts.last_hit})
 	super(colliding, impact_speed)
 
 func measure() -> void:
@@ -348,9 +383,10 @@ func measure() -> void:
 	var gap := offset.distance_to(axis * along_hull) - float(relay_run.traffic_hull.beam) * 0.5 - beam_m * 0.5
 	min_traffic_gap = minf(min_traffic_gap, gap)
 	# Launch ring plane.
-	if undocked and not events.has("start_ring_passed") and ship.position.z < lane_entry(0).z:
+	var dep := departure_leg(level.stops[port_index].id)
+	if undocked and not events.has("start_ring_passed") and (ship.position - lane_entry(dep)).dot(dep_axis) > 0.0:
 		report("start_ring_passed", {"x": ship.position.x, "speed": speed, "on_highway": active_leg >= 0})
-	if undocked and not events.has("exit_gate_passed") and ship.position.z < lane_entry(1).z:
+	if undocked and not events.has("exit_gate_passed") and (ship.position - lane_entry(legs[dep].opposite)).dot(dep_axis) > 0.0:
 		report("exit_gate_passed", {"x": ship.position.x, "speed": speed})
 	if active_leg >= 0 and not was_on_highway:
 		report("highway_entry", {"speed": speed})
@@ -358,10 +394,14 @@ func measure() -> void:
 		report("highway_exit", {"speed": speed, "z": ship.position.z})
 	was_on_highway = active_leg >= 0
 	if active_leg >= 0:
+		var heading := lane_heading(active_leg)
+		var step := speed * get_physics_process_delta_time() + 0.01
 		for ring in highway_rings:
-			if ring.lane == 0 and ring.position.z > ship.position.z and ring.position.z <= ship.position.z + speed / 60.0 + 0.01:
-				rings_passed.append(clock)
-				report("ring_%d" % rings_passed.size(), {"progress": ring.progress, "speed": speed})
+			if ring.leg == active_leg:
+				var along := (ring.position - ship.position).dot(heading)
+				if along <= 0.0 and along > -step:
+					rings_passed.append(clock)
+					report("ring_%d" % rings_passed.size(), {"progress": ring.progress, "speed": speed})
 	# Landmark.
 	var to_landmark := ship.position.distance_to(relay_run.landmark)
 	landmark_closest = minf(landmark_closest, to_landmark)
@@ -373,10 +413,10 @@ func measure() -> void:
 		report("landmark_in_view", {"distance": to_landmark})
 	if trial == "D" and not events.has("D_noticed") and (events.has("landmark_sensor") or events.has("landmark_signal_in_view")):
 		report("D_noticed", {"distance": to_landmark, "z": ship.position.z, "x": ship.position.x})
-	if trial == "D" and events.has("D_noticed") and not events.has("D_visited") and to_landmark < relay_run.LANDMARK_VISIT_RANGE:
+	if trial == "D" and events.has("D_noticed") and not events.has("D_visited") and to_landmark < relay_run.landmark_visit_range:
 		report("D_visited", {"distance": to_landmark})
-	if not events.has("relay_in_view") and in_view(stop_position(1)):
-		report("relay_in_view", {"distance": ship.position.distance_to(stop_position(1))})
+	if not events.has("relay_in_view") and in_view(relay_position()):
+		report("relay_in_view", {"distance": ship.position.distance_to(relay_position())})
 	if not events.has("approach_in_view") and in_view(relay_run.approach_point):
 		report("approach_in_view", {"distance": ship.position.distance_to(relay_run.approach_point)})
 	measure_travel_view(speed)
@@ -428,16 +468,17 @@ func measure_travel_view(speed: float) -> void:
 		report("travel_view_end", {"speed": speed})
 	var station: Vector3 = relay_run.waystation
 	var station_share := screen_share(station, station + Vector3.UP * 190.0)
+	var to_station := station - ship.position
 	if not events.has("station_in_view") and station_share > 0.0:
 		report("station_in_view", {"distance": ship.position.distance_to(station), "share": station_share,
-			"metres_before_abeam": ship.position.z - station.z, "lateral": station.x - ship.position.x})
-	if events.has("station_in_view") and not events.has("station_abeam") and ship.position.z < station.z:
-		report("station_abeam", {"lateral": absf(ship.position.x - station.x)})
+			"metres_before_abeam": to_station.dot(dep_axis), "lateral": to_station.dot(dep_right)})
+	if events.has("station_in_view") and not events.has("station_abeam") and to_station.dot(dep_axis) < 0.0:
+		report("station_abeam", {"lateral": absf(to_station.dot(dep_right))})
 	if events.has("station_in_view") and not events.has("station_left_view") and station_share == 0.0 and travel_camera.blend >= 1.0:
 		report("station_left_view", {"distance": ship.position.distance_to(station)})
 	if not events.has("station_sensor") and relay_run.waystation_on_sensor(ship.position):
 		report("station_sensor", {"distance": ship.position.distance_to(station), "speed": speed})
-	var relay := stop_position(1)
+	var relay := relay_position()
 	var relay_share := screen_share(relay, relay + Vector3.UP * 125.0)
 	if relay_share > 0.0 and not events.has("relay_on_horizon"):
 		report("relay_on_horizon", {"distance": ship.position.distance_to(relay), "share": relay_share})
@@ -496,19 +537,19 @@ func lanes_trial() -> void:
 		undocked = true
 		tap(KEY_X)
 		return
-	if lane_leg >= HIGHWAYS.size() * 2:
+	if lane_leg >= legs.size():
 		hold(KEY_W, false)
 		aim = Vector3.INF
 		return
 	if lane_leg < 0 or (lane_entered < INF and active_leg < 0) or (lane_entered == INF and clock - lane_started > 15.0):
 		if lane_leg >= 0:
-			var exit := lane_entry(lane_leg ^ 1)
-			report("lane_done", {"leg": lane_leg, "from": STOPS[lane_stop(lane_leg)], "to": STOPS[lane_stop(lane_leg ^ 1)],
+			var exit := lane_exit(lane_leg)
+			report("lane_done", {"leg": lane_leg, "from": legs[lane_leg].from, "to": legs[lane_leg].to,
 				"entered": lane_entered < INF, "ride_s": snappedf(clock - lane_entered, 0.01) if lane_entered < INF else -1,
 				"exit_miss_m": snappedf(ship.position.distance_to(exit), 0.1), "speed": snappedf(velocity.length(), 0.1)})
 		lane_leg += 1
 		lane_entered = INF
-		if lane_leg >= HIGHWAYS.size() * 2:
+		if lane_leg >= legs.size():
 			report("lanes_finished")
 			return
 		var heading := lane_heading(lane_leg)
@@ -532,5 +573,5 @@ func watch_convoy() -> void:
 		if not (convoy_reached.is_empty() and convoy_leg == 0):
 			report("convoy_waypoint", {"reached": (convoy_leg + 3) % 4, "next": convoy_leg})
 		convoy_reached.append(convoy_leg)
-	if convoy_reached.size() >= 2 and lane_leg >= HIGHWAYS.size() * 2 and finish_at == INF:
+	if convoy_reached.size() >= 2 and lane_leg >= legs.size() and finish_at == INF:
 		finish_at = clock

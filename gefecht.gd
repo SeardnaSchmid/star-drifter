@@ -177,6 +177,10 @@ func targets() -> Array[Node3D]:
 func target_name(_target: Node3D) -> String:
 	return opponent.name
 
+# Friendly-fire check for HUD cues: in the convoy the escort is an ally.
+func is_hostile(target: Node3D) -> bool:
+	return target != null
+
 func combat_active() -> bool:
 	return player_hp > 0 and enemy_hp > 0 and not escaped
 
@@ -369,6 +373,11 @@ func steer_ship(body: CharacterBody3D, platform: Dictionary, turn_rate: float, d
 	var desired_rate := signf(error) * minf(max_rate, sqrt(2.0 * angular_accel * absf(error)))
 	turn_rate = move_toward(turn_rate, desired_rate, angular_accel * dt)
 	body.rotation.y += turn_rate * dt
+	# Visual bank: AI hulls lean into turns like the player's fighter, so the
+	# bandit reads as a living ship instead of a sliding tile.
+	var bank_limit := deg_to_rad(12.0)
+	var ai_bank := clampf(turn_rate / max_rate, -1.0, 1.0) * bank_limit
+	body.rotation.z = move_toward(body.rotation.z, ai_bank, bank_limit * 9.0 * dt)
 	var delta_v := body.basis.inverse() * (desired_velocity.limit_length(platform.max_speed) - body.velocity)
 	var longitudinal := float(platform.thrust if delta_v.z < 0 else platform.reverse) / float(platform.mass)
 	var lateral := float(platform.lateral) / float(platform.mass)

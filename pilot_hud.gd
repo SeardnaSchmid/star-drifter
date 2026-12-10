@@ -7,8 +7,9 @@ const GOLD := Color("#ffc982")
 const HOSTILE := Color("#ff8c83")
 const RADAR_RANGE := 1500.0
 const HIGHWAY_COLOR := Color("#7db9ff")
-# Points of interest stay "?" on the near radar until flown this close once.
-const IDENTIFY_RANGE := 700.0
+# First-sighting bloom: seconds the discovery ring lives after a point of
+# interest appeared on screen for the first time.
+const BLOOM_TIME := 0.9
 
 enum ContactKind { HIGHWAY, STATION, ROCK, SHIP, WRECK }
 
@@ -19,7 +20,7 @@ class Contact:
 	var label: String
 	var locked: bool
 	var extent := 0.0  # body radius in metres (rocks)
-	var unknown := false  # found but not yet identified: drawn as "?"
+	var unknown := false  # never yet seen on screen: drawn as "?"
 
 	func _init(offset: Vector3, type: ContactKind, title: String, is_locked: bool) -> void:
 		relative = Vector3(offset.x, 0.0, offset.z)
@@ -35,7 +36,11 @@ var navigation_note := ""
 var mode := ""
 var help_visible := false
 var surface := StyleBoxFlat.new()
-var identified: Dictionary = {}  # label -> true once seen up close
+# Discovery memory: a point of interest stays "?" on the near radar until the
+# pilot has actually seen it on screen. `seen` remembers the sighting for the
+# whole route; `bloom` counts the discovery ring down once it has started.
+var seen := {}     # label -> true once spotted in the camera view
+var bloom := {}    # label -> seconds left of the first-sighting ring
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -44,7 +49,11 @@ func _ready() -> void:
 	surface.set_border_width_all(1)
 	surface.set_corner_radius_all(7)
 
-func _process(_dt: float) -> void:
+func _process(dt: float) -> void:
+	for label in bloom.keys():
+		bloom[label] = float(bloom[label]) - dt
+		if float(bloom[label]) <= 0.0:
+			bloom.erase(label)
 	queue_redraw()
 
 func _draw() -> void:
@@ -64,6 +73,8 @@ func _draw() -> void:
 		draw_ship_readout(Rect2(size.x * 0.5 - 119, size.y - 68, 238, 50))
 		if show_cues:
 			draw_flight_cues(contacts)
+			draw_lead_marker()
+			draw_damage_flash()
 	if help_visible:
 		draw_shorthelp()
 
@@ -85,7 +96,7 @@ func collect_contacts() -> Array[Contact]:
 		add_contact(contacts, highway_ring.position, ContactKind.HIGHWAY, "Plasmaring")
 	for stop in range(flight.STOPS.size()):
 		add_contact(contacts, flight.stop_position(stop), ContactKind.STATION, flight.STOPS[stop])
-	add_contact(contacts, flight.stop_position(flight.TEST_HUB) + flight.TEST_BUOY_OFFSET, ContactKind.STATION, "Boje B")
+	add_contact(contacts, flight.test_buoy_position(), ContactKind.STATION, "Boje B")
 	for rock in flight.sensor_asteroids:
 		var rock_contact := add_contact(contacts, rock.position, ContactKind.ROCK, "Asteroid")
 		if rock_contact != null:
@@ -93,15 +104,10 @@ func collect_contacts() -> Array[Contact]:
 	for target in flight.targets():
 		if target.visible:
 			add_contact(contacts, target.position, ContactKind.SHIP, flight.target_name(target), target == flight.locked)
-	for wreck in [add_contact(contacts, flight.wreck_field, ContactKind.WRECK, "Wrackfeld"),
-			add_contact(contacts, flight.relay_run.landmark, ContactKind.WRECK, "Kreuzerwrack")]:
-		if wreck == null:
-			continue
-		if wreck.distance_squared < IDENTIFY_RANGE * IDENTIFY_RANGE:
-			identified[wreck.label] = true
-		wreck.unknown = not identified.has(wreck.label)
+	add_contact(contacts, flight.wreck_field, ContactKind.WRECK, "Wrackfeld")
+	add_contact(contacts, flight.relay_run.landmark, ContactKind.WRECK, "Kreuzerwrack")
 	add_contact(contacts, flight.relay_run.approach_point, ContactKind.STATION, "Anflugbake")
-	add_contact(contacts, flight.relay_run.waystation, ContactKind.STATION, flight.relay_run.WAYSTATION_NAME)
+	add_contact(contacts, flight.relay_run.waystation, ContactKind.STATION, flight.relay_run.waystation_name)
 	contacts.sort_custom(func(a: Contact, b: Contact): return a.distance_squared < b.distance_squared)
 	return contacts
 
@@ -111,8 +117,27 @@ func add_contact(contacts: Array[Contact], point: Vector3, kind: ContactKind, la
 	if planar_distance > RADAR_RANGE * RADAR_RANGE:
 		return null
 	var contact := Contact.new(relative, kind, label, locked)
+	# Points of interest (gates, stations, wrecks) stay "?" until the pilot has
+	# really seen them: the near radar is a sketchbook, not a truth table. Rocks
+	# and ships keep showing – hiding hazards or bandits would be cheap tricks.
+	if kind == ContactKind.HIGHWAY or kind == ContactKind.STATION or kind == ContactKind.WRECK:
+		spot(contact, point)
+		contact.unknown = not seen.has(label)
 	contacts.append(contact)
 	return contact
+
+# Records a first sighting: a point of interest counts as seen once it lies in
+# the camera frustum AND its projection lands inside the viewport – so a contact
+# only leaves the "?" when the pilot could actually have looked at it.
+func spot(contact: Contact, point: Vector3) -> void:
+	if seen.has(contact.label) or flight.camera == null:
+		return
+	if not flight.camera.is_position_in_frustum(point):
+		return
+	if not Rect2(Vector2.ZERO, size).has_point(flight.camera.unproject_position(point)):
+		return
+	seen[contact.label] = true
+	bloom[contact.label] = BLOOM_TIME
 
 func contact_color(contact: Contact) -> Color:
 	match contact.kind:
@@ -167,6 +192,8 @@ func draw_radar(box: Rect2, contacts: Array[Contact]) -> void:
 	for contact in contacts:
 		var point := center + Vector2(contact.relative.x, contact.relative.z) * (RADIUS / RADAR_RANGE)
 		draw_contact_symbol(point, contact, 0.55)
+		draw_contact_name(point, contact)
+		draw_sighting_bloom(point, contact)
 	if not destination_name.is_empty():
 		var waypoint := center + (radar_position(center, RADIUS, destination) - center).limit_length(RADIUS - 3.0)
 		draw_circle(waypoint, 3.3, CYAN, false, 1.4, true)
@@ -175,6 +202,27 @@ func draw_radar(box: Rect2, contacts: Array[Contact]) -> void:
 		center + nose * 8.0, center - nose * 4.0 + nose.orthogonal() * 4.5,
 		center - nose * 2.0, center - nose * 4.0 - nose.orthogonal() * 4.5,
 	]), INK)
+
+# The name of a point of interest appears once it has been seen on screen –
+# naming IS the discovery reward. Rings stay unlabeled (they are many and all
+# alike); wrecks and stations earn their text.
+func draw_contact_name(point: Vector2, contact: Contact) -> void:
+	if not seen.has(contact.label):
+		return
+	if contact.kind != ContactKind.STATION and contact.kind != ContactKind.WRECK:
+		return
+	var alpha := 1.0
+	if bloom.has(contact.label):
+		alpha = 1.0 - float(bloom[contact.label]) / BLOOM_TIME
+	text_at(point + Vector2(6.0, 3.0), contact.label, Color(QUIET, alpha), 9)
+
+# First-sighting ring: a halo that expands out of the symbol and fades.
+func draw_sighting_bloom(point: Vector2, contact: Contact) -> void:
+	if not bloom.has(contact.label):
+		return
+	var progress := 1.0 - float(bloom[contact.label]) / BLOOM_TIME
+	draw_arc(point, 3.0 + progress * 9.0, 0.0, TAU, 24,
+		Color(contact_color(contact), 1.0 - progress), 1.4, true)
 
 func draw_ship_readout(box: Rect2) -> void:
 	draw_style_box(surface, box)
@@ -251,3 +299,59 @@ func draw_flight_cues(_contacts: Array[Contact]) -> void:
 	var label := "%.0f m/s" % speed
 	draw_string_outline(ThemeDB.fallback_font, point, label, HORIZONTAL_ALIGNMENT_CENTER, 108, 18, 3, Color("#080d17"))
 	text_at(point, label, INK, 18, 108, HORIZONTAL_ALIGNMENT_CENTER)
+
+# Firing solution: where a shot loosed right now will meet a locked hostile,
+# iterated twice so the lead converges even at short range. Fly the nose so the
+# diamond sits on the bandit.
+func draw_lead_marker() -> void:
+	var target: CharacterBody3D = flight.locked
+	if target == null or not flight.combat_active() or not flight.is_hostile(target):
+		return
+	var shot_speed: float = flight.SHOT_SPEED * flight.zoom
+	if shot_speed <= 0.0:
+		return
+	var muzzle: Vector3 = flight.ship.to_global(Vector3(0, 0.5, -0.7 * flight.zoom))
+	var target_position: Vector3 = target.global_position
+	var target_speed: Vector3 = target.velocity
+	var predicted: Vector3 = target_position
+	for _pass in range(2):
+		var to_target: Vector3 = predicted - muzzle
+		to_target.y = 0.0
+		var time_of_flight: float = to_target.length() / shot_speed
+		predicted = target_position + target_speed * time_of_flight
+	var aim_pixel: Vector2 = flight.camera.unproject_position(predicted)
+	var target_pixel: Vector2 = flight.camera.unproject_position(target_position)
+	var range_to_target: float = target_position.distance_to(flight.ship.position)
+	if aim_pixel.distance_to(target_pixel) < 4.0 or range_to_target < 12.0:
+		# Close or effectively stationary: the solution is the target itself.
+		draw_circle(target_pixel, 5.0, GOLD, false, 2.0, true)
+		return
+	# Dashed rail from the bandit to where the shots land.
+	var segments := 9
+	for i in range(segments):
+		var from := target_pixel.lerp(aim_pixel, float(i) / segments)
+		var to := target_pixel.lerp(aim_pixel, float(i + 1) / segments)
+		if i % 2 == 0:
+			draw_line(from, to, Color(GOLD, 0.55), 1.6, true)
+	# Aim diamond, brighter when the bandit is inside effective range.
+	var hot := range_to_target < 700.0
+	var color := Color.WHITE if hot else GOLD
+	draw_colored_polygon(PackedVector2Array([aim_pixel + Vector2.UP * 8, aim_pixel + Vector2.RIGHT * 5,
+		aim_pixel + Vector2.DOWN * 8, aim_pixel + Vector2.LEFT * 5]), color)
+	var range_text := "%dm" % roundi(range_to_target)
+	text_at(aim_pixel + Vector2(10, -10), range_text, color, 12)
+
+# Red/blue vignette that flares with the last hit taken: cyan for shield hits,
+# red for hull hits.
+func draw_damage_flash() -> void:
+	var systems: Variant = flight.player_systems
+	var amount: float = maxf(float(systems.shield_flash) / 0.2, float(systems.hull_flash) / 0.16)
+	if amount <= 0.0:
+		return
+	var flash: float = clampf(amount, 0.0, 1.0)
+	var color := Color("#63e1fc") if float(systems.shield_flash) > 0.0 else Color("#ff5d55")
+	var border := 34.0 * flash
+	draw_rect(Rect2(0, 0, size.x, border), Color(color, 0.55 * flash))
+	draw_rect(Rect2(0, size.y - border, size.x, border), Color(color, 0.55 * flash))
+	draw_rect(Rect2(0, 0, border, size.y), Color(color, 0.55 * flash))
+	draw_rect(Rect2(size.x - border, 0, border, size.y), Color(color, 0.55 * flash))

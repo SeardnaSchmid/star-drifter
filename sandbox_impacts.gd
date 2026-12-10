@@ -20,6 +20,8 @@ const BOUNCE := 0.18
 const FRICTION := 0.25
 
 var bodies: Dictionary[CharacterBody3D, BodyState] = {}
+# Diagnostics: what the latest move() ran into, for trial reports.
+var last_hit := ""
 
 func add_ship(body: CharacterBody3D, platform: Dictionary) -> void:
 	var recovery := float(platform.torque) / float(platform.inertia) * 0.22
@@ -51,6 +53,9 @@ func move(body: CharacterBody3D, dt: float, pilot_rate := 0.0) -> bool:
 	var collision := body.move_and_collide(body.velocity * dt)
 	if collision == null:
 		return false
+	var collider := collision.get_collider()
+	if collider is Node:
+		last_hit = "%s @ %s" % [collider.get_path(), (collider as Node3D).global_position if collider is Node3D else Vector3.ZERO]
 	var normal := collision.get_normal()
 	normal.y = 0.0
 	if not normal.is_zero_approx():

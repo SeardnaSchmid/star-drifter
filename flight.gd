@@ -23,17 +23,26 @@ var max_turn_deg := 85.0
 # Camera / visuals scale with ship size (1 = medium fighter).
 var zoom := 1.0
 var exhaust: Array[Node3D] = []
-var exhaust_materials: Array[ShaderMaterial] = []
+var exhaust_materials: Array[Array] = []
 # true: nozzles show the thrust that really changes the velocity (quiet at the
 # speed cap); false: they show the pilot's input.
 var nozzles_show_real_thrust := true
 var yaw_rate := 0.0
 var target_heading := 0.0
+# 2.5D arcade bank: the hull rolls into turns and leans against strafes, like
+# the wings of an old-school space shooter. Purely visual on the hull node;
+# it never changes the flight model or the collider behaviour.
+var bank_angle := 0.0
+const BANK_MAX_DEG := 14.0
+const BANK_RESPONSE := 9.0
 
 var ship := CharacterBody3D.new()
 var camera := Camera3D.new()
-# At a screen edge the hull shifts at most 15% of the viewport from center.
-const POINTER_LOOK_AHEAD := 0.30
+# Mouse look-ahead: the camera leads toward the pointer by this share of its
+# distance from screen centre, but never more than POINTER_LOOK_MAX of the
+# view height, so the hull always stays near the middle of the screen.
+const POINTER_LOOK_AHEAD := 0.20
+const POINTER_LOOK_MAX := 0.08
 const CAMERA_RESPONSE := 7.0
 var camera_lead := Vector3.ZERO
 var brake_thrust_multiplier := 1.0
@@ -166,19 +175,55 @@ func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.1
 	reach *= zoom
 	cone.height = reach
 	var shader_material: ShaderMaterial = null
+	var plume := Node3D.new()
+	ship.add_child(plume)
+	plume.position = nozzle
+	plume.quaternion = Quaternion(Vector3.UP, direction)
+	var materials: Array[ShaderMaterial] = []
+	if hull.id == Catalog.PLAYER_FRIGATE and main:
+		# One thin pale streak per drive bell.
+		for offset: Vector2 in DRIVE_BELLS:
+			var streak := CylinderMesh.new()
+			streak.height = reach
+			streak.bottom_radius = DRIVE_BELL_RADIUS * 0.7
+			streak.top_radius = DRIVE_BELL_RADIUS * 0.25
+			streak.radial_segments = 10
+			var streak_material := ShaderMaterial.new()
+			streak_material.shader = preload("res://frigate_exhaust.gdshader")
+			streak_material.set_shader_parameter("plume_length", reach)
+			streak.material = streak_material
+			var streak_jet := MeshInstance3D.new()
+			streak_jet.mesh = streak
+			streak_jet.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			plume.add_child(streak_jet)
+			streak_jet.position = plume.quaternion.inverse() * Vector3(offset.x, offset.y, 0) + Vector3.UP * reach * 0.5
+			materials.append(streak_material)
+		plume.hide()
+		exhaust.append(plume)
+		exhaust_materials.append(materials)
+		return
 	if hull.id == Catalog.PLAYER_FRIGATE:
 		shader_material = ShaderMaterial.new()
 		shader_material.set_shader_parameter("plume_length", reach)
-		if main:
-			# Fusion torch: a hot core that narrows to a point.
-			shader_material.shader = preload("res://frigate_exhaust.gdshader")
-			cone.bottom_radius = width * zoom
-			cone.top_radius = 0
-		else:
-			# Cold-gas thruster: a pale puff that widens as it leaves the nozzle.
-			shader_material.shader = preload("res://cold_gas.gdshader")
-			cone.bottom_radius = width * zoom * 0.45
-			cone.top_radius = width * zoom * 2.4
+		# Cold-gas thruster: a pale puff that widens as it leaves the nozzle.
+		shader_material.shader = preload("res://cold_gas.gdshader")
+		cone.bottom_radius = width * zoom * 0.45
+		cone.top_radius = width * zoom * 2.4
+		# Bright cyan gas core right at the nozzle, inside the white puff.
+		var core := CylinderMesh.new()
+		core.height = reach * 0.4
+		core.bottom_radius = width * zoom * 0.42
+		core.top_radius = width * zoom * 0.12
+		var core_material := ShaderMaterial.new()
+		core_material.shader = preload("res://rcs_core.gdshader")
+		core_material.set_shader_parameter("plume_length", reach * 0.4)
+		core.material = core_material
+		var core_jet := MeshInstance3D.new()
+		core_jet.mesh = core
+		core_jet.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		plume.add_child(core_jet)
+		core_jet.position.y = reach * 0.2
+		materials.append(core_material)
 		cone.material = shader_material
 		jet.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	else:
@@ -189,15 +234,13 @@ func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.1
 		cone.top_radius = 0
 		cone.material = material
 	jet.mesh = cone
-	var plume := Node3D.new()
-	ship.add_child(plume)
-	plume.position = nozzle
-	plume.quaternion = Quaternion(Vector3.UP, direction)
 	plume.add_child(jet)
 	jet.position.y = reach * 0.5
 	plume.hide()
+	if shader_material:
+		materials.append(shader_material)
 	exhaust.append(plume)
-	exhaust_materials.append(shader_material)
+	exhaust_materials.append(materials)
 
 func build_course() -> void:
 	var points := [Vector2(-4.8, 7), Vector2(3, -3), Vector2(-3, -10), Vector2(4, -18),
@@ -232,9 +275,7 @@ func build_course() -> void:
 		block(rock, Vector3.UP * radius * 0.8, Vector3(0.38, 0.32, 0.38), Color.AQUAMARINE)
 
 func _ready() -> void:
-	var sun := DirectionalLight3D.new()
-	add_child(sun)
-	sun.rotation_degrees = Vector3(-55, -25, 0)
+	add_mood_lights(self)
 	add_child(ship)
 	ship.motion_mode = CharacterBody3D.MOTION_MODE_FLOATING
 	apply_hull()
@@ -328,6 +369,7 @@ func restart() -> void:
 	ship.position = START
 	ship.rotation = Vector3.ZERO
 	yaw_rate = 0
+	bank_angle = 0
 	target_heading = 0
 	full_turn = false
 	overload_time = 0
@@ -432,7 +474,8 @@ func hull_plate(parent: PhysicsBody3D, outline: PackedVector2Array, dimensions: 
 	panel.mesh = surface.commit()
 	var material := StandardMaterial3D.new()
 	material.albedo_color = color
-	material.roughness = 0.72
+	material.metallic = 0.2
+	material.roughness = 0.6
 	panel.material_override = material
 	parent.add_child(panel)
 	panel.position = pos
@@ -495,7 +538,10 @@ func build_patrol_frigate(body: PhysicsBody3D, platform: Dictionary) -> void:
 		block(body, socket, Vector3(3.1, 0.54, 2.9), dark)
 		ship_light(body, socket + Vector3(-1.25, 0.29, 0), Vector3(0.19, 0.08, 1.17), stripe)
 	for nozzle in Catalog.patrol_nozzles(length, beam):
-		build_patrol_nozzle(body, nozzle)
+		if nozzle.direction == Vector3.BACK:
+			build_drive_cluster(body, nozzle.at)
+		else:
+			build_patrol_nozzle(body, nozzle)
 
 func build_patrol_nozzle(body: Node3D, nozzle: Dictionary) -> void:
 	var at: Vector3 = nozzle.at
@@ -512,13 +558,53 @@ func build_patrol_nozzle(body: Node3D, nozzle: Dictionary) -> void:
 		material.metallic = 0.1 if rim else 0.65
 		if rim:
 			material.emission_enabled = true
-			material.emission = Color("#11526d")
+			material.emission = Color("#3f9dff")
+			material.emission_energy_multiplier = 1.6
 		tube.material = material
 		var part := MeshInstance3D.new()
 		part.mesh = tube
 		body.add_child(part)
 		part.position = at - direction * (0.05 if rim else tube.height * 0.5)
 		part.quaternion = Quaternion(Vector3.UP, direction)
+
+# Main drive: a 3 × 2 bank of small bells in a dark housing instead of one
+# big bell. Offsets are seen from behind (x starboard, y up).
+const DRIVE_BELLS := [Vector2(-1.9, -0.75), Vector2(0, -0.75), Vector2(1.9, -0.75),
+	Vector2(-1.9, 0.75), Vector2(0, 0.75), Vector2(1.9, 0.75)]
+const DRIVE_BELL_RADIUS := 0.74
+# Shared by the player's bells so thrust can light them (see show_nozzles).
+var drive_glow: StandardMaterial3D
+
+func build_drive_cluster(body: PhysicsBody3D, at: Vector3) -> void:
+	block(body, at + Vector3(0, 0, -1.0), Vector3(6.2, 3.1, 2.0), Color("#1d2833"))
+	block(body, at + Vector3(0, 1.62, -1.1), Vector3(6.5, 0.16, 2.2), Color("#4b657a"))
+	var glow := StandardMaterial3D.new()
+	glow.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	set_drive_glow(glow, 0.0)
+	if body == ship:
+		drive_glow = glow
+	for offset: Vector2 in DRIVE_BELLS:
+		var bell_at := at + Vector3(offset.x, offset.y, 0)
+		build_patrol_nozzle(body, {"at": bell_at, "direction": Vector3.BACK, "radius": DRIVE_BELL_RADIUS})
+		var core := MeshInstance3D.new()
+		var disc := CylinderMesh.new()
+		disc.top_radius = DRIVE_BELL_RADIUS * 0.72
+		disc.bottom_radius = disc.top_radius
+		disc.height = 0.04
+		disc.radial_segments = 14
+		core.mesh = disc
+		core.material_override = glow
+		body.add_child(core)
+		core.position = bell_at - Vector3.BACK * 0.12
+		core.rotation.x = PI / 2
+
+# Bell throats: a faint blue pilot glow at rest, white-blue and blooming at
+# full thrust, hotter still in cruise and boost.
+func set_drive_glow(material: StandardMaterial3D, power: float) -> void:
+	var throttle := clampf(power, 0.0, 1.0)
+	var heat := clampf(power - 1.0, 0.0, 1.0)
+	var color := Color("#0e2a63").lerp(Color("#bfe6ff"), throttle).lerp(Color.WHITE, heat * 0.6)
+	material.albedo_color = color * lerpf(1.0, 2.6, throttle) * (1.0 + heat * 0.6)
 
 func build_ship_visual(body: PhysicsBody3D, platform: Dictionary, hostile := false) -> void:
 	if platform.id == Catalog.PLAYER_FRIGATE:
@@ -694,14 +780,41 @@ var sky_material: ShaderMaterial
 var space_dust := preload("res://space_dust.gd").new()
 var hull_flow := preload("res://hull_flow.gd").new()
 
+# Night-blue mood: a cool key light from ahead-left and a faint blue rim from
+# behind, so hull edges catch light and the emissive parts carry the scene.
+static func add_mood_lights(parent: Node) -> void:
+	var sun := DirectionalLight3D.new()
+	parent.add_child(sun)
+	sun.rotation_degrees = Vector3(-55, -25, 0)
+	sun.light_color = Color("#d4e2ff")
+	sun.light_energy = 0.6
+	var rim := DirectionalLight3D.new()
+	parent.add_child(rim)
+	rim.rotation_degrees = Vector3(-20, 160, 0)
+	rim.light_color = Color("#3d7dff")
+	rim.light_energy = 0.4
+
+static func mood_environment() -> Environment:
+	var environment := Environment.new()
+	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	environment.ambient_light_color = Color("#3e5a94")
+	environment.ambient_light_energy = 0.16
+	environment.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	environment.tonemap_exposure = 1.05
+	# Bloom only for what outshines lit hull: nozzles, lamps, plumes.
+	environment.glow_enabled = true
+	environment.glow_intensity = 0.9
+	environment.glow_strength = 1.1
+	environment.glow_bloom = 0.0
+	environment.glow_hdr_threshold = 1.0
+	environment.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN
+	return environment
+
 func build_space_background() -> void:
 	var environment := WorldEnvironment.new()
-	environment.environment = Environment.new()
+	environment.environment = mood_environment()
 	environment.environment.background_mode = Environment.BG_CANVAS
 	environment.environment.background_canvas_max_layer = -1
-	environment.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	environment.environment.ambient_light_color = Color("#9babca")
-	environment.environment.ambient_light_energy = 0.35
 	add_child(environment)
 
 	var background := CanvasLayer.new()
@@ -733,7 +846,8 @@ func camera_offset() -> Vector3:
 
 func camera_look_ahead() -> Vector3:
 	var center := get_viewport().get_visible_rect().get_center()
-	return (flight_plane_point(get_viewport().get_mouse_position()) - flight_plane_point(center)) * POINTER_LOOK_AHEAD
+	var lead := (flight_plane_point(get_viewport().get_mouse_position()) - flight_plane_point(center)) * POINTER_LOOK_AHEAD
+	return lead.limit_length(camera.size * POINTER_LOOK_MAX)
 
 # Stick with a radial deadzone, rescaled to 0..1 past it. Screen axes (y down).
 func pad_stick(x_axis: JoyAxis, y_axis: JoyAxis) -> Vector2:
@@ -1225,6 +1339,14 @@ func advance_flight(dt: float, translation: Vector2, braking := false, turn_limi
 	else:
 		ship.rotate_y(step)
 
+	# Wings roll with the turn rate; a full strafe leans the hull the other way.
+	var bank_target := clampf(yaw_rate / maxf(deg_to_rad(max_turn_deg), 0.001), -1.0, 1.0)
+	if absf(translation.x) > 0.08:
+		bank_target = clampf(bank_target * 0.55 + translation.x * 0.8, -1.0, 1.0)
+	bank_angle = move_toward(bank_angle, bank_target * deg_to_rad(BANK_MAX_DEG),
+		deg_to_rad(BANK_MAX_DEG * BANK_RESPONSE) * dt)
+	ship.rotation.z = bank_angle
+
 	if braking:
 		# Request only enough counterthrust to reach zero, including this tick's gravity.
 		var stop_force := -(velocity / dt + gravity_at(ship.position)) * flight_mass
@@ -1267,6 +1389,8 @@ func show_nozzles(command: Vector2, yaw_command: float) -> void:
 		nozzle_power = [command.y, -command.y, -command.y, fore, -fore, aft, -aft]
 	else:
 		nozzle_power = [command.y, -command.y, command.x, -command.x]
+	if drive_glow:
+		set_drive_glow(drive_glow, maxf(nozzle_power[0], 0.0))
 	for index in range(exhaust.size()):
 		var power: float = nozzle_power[index]
 		var plume := exhaust[index]
@@ -1277,8 +1401,7 @@ func show_nozzles(command: Vector2, yaw_command: float) -> void:
 		var length := minf(power, 1.0) + overdrive * 0.5
 		var girth := 1.0 + overdrive * 0.15
 		plume.scale = Vector3(girth, maxf(0.01, length), girth)
-		var material := exhaust_materials[index]
-		if material:
+		for material: ShaderMaterial in exhaust_materials[index]:
 			material.set_shader_parameter("power", power)
 
 func nozzle_commands(world_force: Vector3) -> Vector2:

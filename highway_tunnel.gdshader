@@ -75,5 +75,5 @@ void fragment() {
 	color += mix(violet, white, 0.5) * exp(-pow((r - shock) / 0.035, 2.0)) * ring_pulse * 0.55;
 	vec3 flash = mix(white, violet, smoothstep(0.0, 1.0, r)) * burst * (0.3 + 0.7 * exp(-r * 2.5));
 
-	COLOR = vec4(color * amount + flash, 1.0);
+	COLOR = vec4(color * amount * 0.38 + flash * 0.40, 1.0);
 }

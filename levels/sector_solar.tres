@@ -1,0 +1,152 @@
+[gd_resource type="Resource" format=3]
+
+[ext_resource type="Script" path="res://levels/field_def.gd" id="1_jh38j"]
+[ext_resource type="Script" path="res://levels/landmark_def.gd" id="2_7gy8d"]
+[ext_resource type="Script" path="res://levels/link_def.gd" id="3_nhvxs"]
+[ext_resource type="Script" path="res://levels/level_data.gd" id="4_1r1lc"]
+[ext_resource type="Script" path="res://levels/spawn_def.gd" id="5_ex4g4"]
+[ext_resource type="Script" path="res://levels/stop_def.gd" id="6_b086x"]
+[ext_resource type="Script" path="res://levels/traffic_def.gd" id="7_v5pf8"]
+
+[sub_resource type="Resource" id="Resource_jh38j"]
+script = ExtResource("1_jh38j")
+anchor = "Asteroidenstation"
+offset = Vector3(720, 0, 100)
+grid_size = Vector2i(6, 4)
+grid = Vector2(53, 55)
+grid_origin = Vector2(-132.5, 160)
+jitter = 4.0
+count = 24
+radius_min = 3.0
+radius_max = 8.0
+moving_pct = 1.0
+seed = 541
+
+[sub_resource type="Resource" id="Resource_7gy8d"]
+script = ExtResource("2_7gy8d")
+id = "Kreuzerwrack"
+anchor = "Solarhafen"
+offset = Vector3(209.755, 0, -1826.473)
+rot = 0.55
+sensor_range = 1500.0
+visit_range = 220.0
+seed = 1700
+
+[sub_resource type="Resource" id="Resource_nhvxs"]
+script = ExtResource("2_7gy8d")
+id = "Wegstation Mira"
+kind = 1
+anchor_link = "Solarhafen>Relaisstation"
+along = 6000.0
+side = 850.0
+sensor_range = 3500.0
+visit_range = 350.0
+
+[sub_resource type="Resource" id="Resource_ex4g4"]
+script = ExtResource("2_7gy8d")
+id = "Anflugbake Relais"
+kind = 2
+anchor = "Relaisstation"
+offset = Vector3(40.915, 0, 144.312)
+
+[sub_resource type="Resource" id="Resource_po28t"]
+script = ExtResource("3_nhvxs")
+a = "Solarhafen"
+b = "Relaisstation"
+
+[sub_resource type="Resource" id="Resource_cy2pw"]
+script = ExtResource("3_nhvxs")
+a = "Relaisstation"
+b = "Asteroidenstation"
+
+[sub_resource type="Resource" id="Resource_yickf"]
+script = ExtResource("3_nhvxs")
+a = "Relaisstation"
+b = "Sprungtor Nord"
+
+[sub_resource type="Resource" id="Resource_6w0bc"]
+script = ExtResource("3_nhvxs")
+a = "Solarhafen"
+b = "Kühlmitteldepot"
+gate_offset = 390.0
+
+[sub_resource type="Resource" id="Resource_m3qoo"]
+script = ExtResource("3_nhvxs")
+a = "Testbucht"
+b = "Relaisstation"
+
+[sub_resource type="Resource" id="Resource_oa0wa"]
+script = ExtResource("3_nhvxs")
+a = "Kühlmitteldepot"
+b = "Sperrtor Ost"
+closed = true
+
+[sub_resource type="Resource" id="Resource_nsgif"]
+script = ExtResource("6_b086x")
+id = "Solarhafen"
+pos = Vector3(2.0928874, 0, 7.4478807)
+gate_offset = 192.0
+sensor_range = 1000.0
+
+[sub_resource type="Resource" id="Resource_onnoc"]
+script = ExtResource("6_b086x")
+id = "Relaisstation"
+pos = Vector3(-1.4, 0, -4.872)
+kind = 1
+sensor_range = 1000.0
+
+[sub_resource type="Resource" id="Resource_q01nx"]
+script = ExtResource("6_b086x")
+id = "Asteroidenstation"
+pos = Vector3(2.7, 0, -5.722)
+kind = 2
+sensor_range = 1000.0
+
+[sub_resource type="Resource" id="Resource_qglpy"]
+script = ExtResource("6_b086x")
+id = "Sprungtor Nord"
+pos = Vector3(-4.3852634, 0, -7.772)
+kind = 4
+sensor_range = 1000.0
+
+[sub_resource type="Resource" id="Resource_lojac"]
+script = ExtResource("6_b086x")
+id = "Kühlmitteldepot"
+pos = Vector3(5.091511, 0, 2.0172594)
+kind = 4
+sensor_range = 1000.0
+
+[sub_resource type="Resource" id="Resource_hyu6y"]
+script = ExtResource("6_b086x")
+id = "Sperrtor Ost"
+pos = Vector3(6.6225734, 0, 2.1972594)
+kind = 4
+sensor_range = 1000.0
+
+[sub_resource type="Resource" id="Resource_udw8h"]
+script = ExtResource("6_b086x")
+id = "Testbucht"
+pos = Vector3(-2.95, 0, 7.06)
+kind = 3
+gate_offset = 670.0
+sensor_range = 1000.0
+
+[sub_resource type="Resource" id="Resource_1r1lc"]
+script = ExtResource("7_v5pf8")
+anchor = "Solarhafen"
+hull = "medium_freighter"
+from_pos = Vector3(498.146, 0, -442.663)
+crossing = Vector3(-31.368, 0, -110.639)
+end_x = -760.0
+speed = 25.0
+lead_seconds = 13.2
+
+[resource]
+script = ExtResource("4_1r1lc")
+display_name = "Solarhafen"
+map_origin = Vector3(1400, 0, -7700)
+stops = Array[ExtResource("6_b086x")]([SubResource("Resource_nsgif"), SubResource("Resource_onnoc"), SubResource("Resource_q01nx"), SubResource("Resource_qglpy"), SubResource("Resource_lojac"), SubResource("Resource_hyu6y"), SubResource("Resource_udw8h")])
+links = Array[ExtResource("3_nhvxs")]([SubResource("Resource_po28t"), SubResource("Resource_cy2pw"), SubResource("Resource_yickf"), SubResource("Resource_6w0bc"), SubResource("Resource_m3qoo"), SubResource("Resource_oa0wa")])
+fields = Array[ExtResource("1_jh38j")]([SubResource("Resource_jh38j")])
+landmarks = Array[ExtResource("2_7gy8d")]([SubResource("Resource_7gy8d"), SubResource("Resource_nhvxs"), SubResource("Resource_ex4g4")])
+traffic = Array[ExtResource("7_v5pf8")]([SubResource("Resource_1r1lc")])

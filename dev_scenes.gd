@@ -36,24 +36,25 @@ static func load_scene(flight: Node, id: String) -> bool:
 	flight.dev_menu.course_clock = 0.0
 	if id == "hafen":
 		return true
-	var lane: Vector3 = flight.lane_heading(0)
+	var departure: int = flight.departure_leg(flight.level.stops[flight.port_index].id)
+	var lane: Vector3 = flight.lane_heading(departure)
 	var side := lane.cross(Vector3.UP)
 	var run = flight.relay_run
 	match id:
 		"ablegen":
-			place(flight, flight.START + Vector3(0, 0, -30), Vector3.FORWARD, 20.0)
+			place(flight, flight.port_position() + Vector3(0, 0, -30), Vector3.FORWARD, 20.0)
 		"einfahrt":
-			place(flight, flight.lane_entry(0) - lane * 60.0, lane, 100.0)
+			place(flight, flight.lane_entry(departure) - lane * 60.0, lane, 100.0)
 		"highway":
-			place(flight, flight.lane_entry(0) + lane * 1500.0, lane, flight.HIGHWAY_SPEED)
-			flight.active_leg = 0
+			place(flight, flight.lane_entry(departure) + lane * 1500.0, lane, flight.HIGHWAY_SPEED)
+			flight.active_leg = departure
 			flight.lane_speed = flight.HIGHWAY_SPEED
 			flight.highway_sync_remaining = 0.0
 			settle_travel_view(flight)
 		"wegstation":
 			# Free line west of the rings, 2.5 km before the station is abeam.
-			var along: float = run.WAYSTATION_ALONG - 2500.0
-			place(flight, flight.lane_entry(0) + lane * along - side * 170.0, lane, flight.cruise_travel_speed)
+			var along: float = run.waystation_along - 2500.0
+			place(flight, flight.lane_entry(departure) + lane * along - side * 200.0, lane, flight.cruise_travel_speed)
 			flight.cruise_enabled = true
 			flight.cruise_braking = false
 			settle_travel_view(flight)
@@ -98,9 +99,9 @@ static func load_scene(flight: Node, id: String) -> bool:
 				flight.dev_menu.course.append({"at": 9.0, "velocity": turn_at.direction_to(aim) * 120.0})
 			flight.dev_menu.course.append({"at": 11.5, "velocity": Vector3(1, 0, -1).normalized() * 320.0})
 		"relais":
-			var exit: Vector3 = flight.lane_entry(1)
+			var exit: Vector3 = flight.lane_exit(departure)
 			place(flight, exit - lane * 2200.0, lane, flight.HIGHWAY_SPEED)
-			flight.active_leg = 0
+			flight.active_leg = departure
 			flight.lane_speed = flight.HIGHWAY_SPEED
 			flight.highway_sync_remaining = 0.0
 			settle_travel_view(flight)

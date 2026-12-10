@@ -151,6 +151,38 @@ Abnahmeszene `abnahme` (F4): Vorbeiflug 120 m/s, Feld rechts; 9 s Kurs auf Fels;
 - 24 s Karte: aufgedeckter Streifen um die Flugbahn bei der Asteroidenstation, Rest verschleiert.
 - Nahradar: im Feld nur 2 Felsen in 1,5 km (Feld dünn besetzt) → „mehrere Felsen + Lücke“ nur schwach erkennbar.
 
+## 9 · Nachtrag 2026-12-10: Sektor-Geometrie, Twin-Gates, Lane-Frame
+
+Neuer Sektor (`levels/sector_solar.tres`): Stopps auf der Karte, Relais-Lane 16° westlich von
+Nord, Twin-Carriageways ±70 m, Tore als solide Doppeltore mit Brücke (`builders/highway_builder.gd`,
+Entwurf `docs/design/highway-tor.md`). Die Route Solarhafen→Relais ist über `levels/`+`builders/`
+gebaut; alle Offsets der Route (Freie Linie, Wrack, Bake, Hafenverkehr) sind in den Lane-Frame
+rotiert (Soll-Geometrie §R unverändert: Wrack 1700 m voraus/700 m rechts, Bake 150 m vor Relais
+auf der Achse, Wegstation 6000/850).
+
+- **Gate-Offset pro Link** (`LinkDef.gate_offset`): Die Kühlmitteldepot-Gates sitzen bei 390 m
+  statt 192 m — bei 192 m überlappen sich die beiden Hafen-Gatepaare, und die Relais-Fahrspur
+  streifte die Westring-Platte des Depot-Tors (Kollision auf der Spur). Jetzt entflochten.
+- **Trial-Pilot (`tools/route_trial.gd`) lane-frame**: Freie-Linie-Folgen, Anflug-Carrot und
+  alle Ebenen-Checks in Achsen-Koordinaten. Die Tore sind solide: Anflug kreuzt jede Ebene in
+  der West-Öffnung (Carriageway −70 m) und wechselt erst hinter dem Ausfahrtsring auf die Bake.
+  Am Dock: Nord-Austritt kreuzt die Startring-Ebene bei +55 m in der Ost-Öffnung — ein
+  Seitenschwung ist in den 190 m nicht zu schaffen. Der Trial setzt `highway_view.topdown=false`
+  (sonst bleibt die Travel-Cam aus, je nach gespeichertem Profil).
+- Kollisionsberichte nennen jetzt das Hindernis (`sandbox_impacts.last_hit`).
+
+Ergebnisse (0 Kollisionen, Referenz-Tuning, Topdown aus):
+
+| Trial | Ergebnis |
+|---|---|
+| A_front | vor dem Frachter, Entscheidung 4,3 s, Gap 6,2 m (Metrik, reale Formen frei) |
+| A_behind | hinter dem Frachter, Gap 31,6 m |
+| B (frei) | Bake bei 69,4 s ab Schub; Station im Bild 6,6 s, passiert bei ~31 s |
+| C (Highway) | Gate-Gate 30,1 s, Ringtakt 4,15–4,32 s, Bake 39,2 s ab Schub |
+| C_look | Travel-View 7,25 s; Station 5,7 km im Bild, Blick-Folge 5,0 s; Schiff Median 70 %; Nebel 100 %/29,1 s am Stück |
+| D | Wrack bemerkt 4,4 s, besucht 12,5 s, Bake 95,2 s |
+| L | alle 10 Lanes eingefädelt, Ausfahrt ≤2,7 m genau, 0 Kollisionen; Konvoi-Wegpunkt s. „Offen“ |
+
 ## Offen
 
 - Konvoi-Laufzeit ×3,5 durch neue Distanz – Tempo oder Startpunkt anpassen? (nicht geändert)

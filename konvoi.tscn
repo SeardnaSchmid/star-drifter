@@ -1,6 +1,38 @@
-[gd_scene load_steps=2 format=3]
+[gd_scene format=3 uid="uid://blrhkbgwfbl4w"]
 
-[ext_resource type="Script" path="res://konvoi.gd" id="1"]
+[ext_resource type="Script" uid="uid://dhf1syxa4di5r" path="res://konvoi.gd" id="1"]
+[ext_resource type="Script" uid="uid://qnbnk4jfx8p7" path="res://station_layout.gd" id="2"]
 
-[node name="Konvoi" type="Node3D"]
+[node name="Konvoi" type="Node3D" unique_id=1524482078]
 script = ExtResource("1")
+
+[node name="Stationen" type="Node3D" parent="." unique_id=737431498]
+script = ExtResource("2")
+
+[node name="Solarhafen" type="Marker3D" parent="Stationen" unique_id=2030658613]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2.0928874, 0, 7.4478807)
+gizmo_extents = 0.1
+
+[node name="Relaisstation" type="Marker3D" parent="Stationen" unique_id=1559533588]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.4, 0, -4.872)
+gizmo_extents = 0.1
+
+[node name="Asteroidenstation" type="Marker3D" parent="Stationen" unique_id=1527028730]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2.7, 0, -5.722)
+gizmo_extents = 0.1
+
+[node name="Sprungtor Nord" type="Marker3D" parent="Stationen" unique_id=898890153]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -4.3852634, 0, -7.772)
+gizmo_extents = 0.1
+
+[node name="Kühlmitteldepot" type="Marker3D" parent="Stationen" unique_id=1185947621]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.091511, 0, 2.0172594)
+gizmo_extents = 0.1
+
+[node name="Sperrtor Ost" type="Marker3D" parent="Stationen" unique_id=699433096]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 6.6225734, 0, 2.1972594)
+gizmo_extents = 0.1
+
+[node name="Testbucht" type="Marker3D" parent="Stationen" unique_id=1574317285]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.95, 0, 7.06)
+gizmo_extents = 0.1
