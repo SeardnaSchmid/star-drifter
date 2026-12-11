@@ -1,18 +1,18 @@
-# Graph Report - star-drifter  (2026-12-10)
+# Graph Report - star-drifter  (2026-12-11)
 
 ## Corpus Check
-- 6 files · ~3,494 words
+- 7 files · ~4,485 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 121 file(s) not represented in the graph (top: .uid 52, .gd 41, .gdshader 11)
-- WARNING: 121 of 135 files seen (90%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
+- Unclassified: 126 file(s) not represented in the graph (top: .uid 53, .gd 43, .gdshader 12)
+- WARNING: 126 of 141 files seen (89%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 32 nodes · 31 edges · 5 communities (3 shown, 2 thin omitted)
+- 42 nodes · 40 edges · 6 communities (4 shown, 2 thin omitted)
 - Extraction: 100% EXTRACTED · 0% INFERRED · 0% AMBIGUOUS
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `975548a5`
+- Built from commit: `87622811`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -22,18 +22,19 @@
 - CLAUDE.md
 - deploy.sh
 - Arbeitsanweisung für die Highway-Tore
+- Stardrifter · Fünf Sektor-Blueprints
 
 ## God Nodes (most connected - your core abstractions)
 1. `Solarhafen → Relaisstation (12 km) · Soll/Ist-Protokoll` - 12 edges
-2. `main()` - 5 edges
-3. `Arbeitsanweisung für die Highway-Tore` - 5 edges
-4. `parse()` - 2 edges
-5. `pct()` - 2 edges
-6. `Geometrie (R)` - 1 edges
-7. `1 · Geradeausblick Highway (entscheidend) – Aufnahme `highway_geradeaus.mp4`` - 1 edges
-8. `2 · Seitenblick – Aufnahme `highway_seitenblick.mp4`` - 1 edges
-9. `3 · Freier Cruise (225 m/s)` - 1 edges
-10. `4 · Ablegen, Ankunft, Verbindungen` - 1 edges
+2. `Stardrifter · Fünf Sektor-Blueprints` - 8 edges
+3. `main()` - 5 edges
+4. `Arbeitsanweisung für die Highway-Tore` - 5 edges
+5. `parse()` - 2 edges
+6. `pct()` - 2 edges
+7. `graphify` - 1 edges
+8. `Tuning parameters` - 1 edges
+9. `Summarise Star Drifter flight telemetry from logcat. Usage: adb logcat -d |…` - 1 edges
+10. `1 · Geradeausblick Highway (entscheidend) – Aufnahme `highway_geradeaus.mp4`` - 1 edges
 
 ## Surprising Connections (you probably didn't know these)
 - None detected - all connections are within the same source files.
@@ -41,7 +42,7 @@
 ## Import Cycles
 - None detected.
 
-## Communities (5 total, 2 thin omitted)
+## Communities (6 total, 2 thin omitted)
 
 ### Community 0 - "analyze_flight.py"
 Cohesion: 0.33
@@ -54,6 +55,10 @@ Nodes (12): 1 · Geradeausblick Highway (entscheidend) – Aufnahme `highway_ger
 ### Community 4 - "Arbeitsanweisung für die Highway-Tore"
 Cohesion: 0.33
 Nodes (5): 1. Gemeinsamen Ring bauen, 2. Doppeltor für den Two-Way-Highway zusammensetzen, 3. Einzeltor für den One-Way-Highway bauen, 4. Ergebnis im Spiel prüfen, Arbeitsanweisung für die Highway-Tore
+
+### Community 5 - "Stardrifter · Fünf Sektor-Blueprints"
+Cohesion: 0.22
+Nodes (8): 1 · Hafen mit Ringroute, 2 · Bergbaustich mit Hinterausgang, 3 · Doppelzentrum mit Versorgungskorridor, 4 · Transit mit verborgenem Parallelweg, 5 · Industrieknoten mit zwei Arten von Ausgängen, Ableitung für den Generator, Routendistanzen, Stardrifter · Fünf Sektor-Blueprints
 
 ## Knowledge Gaps
 - **2 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.

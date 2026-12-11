@@ -5,6 +5,9 @@ static var hull_id := "medium_fighter"
 static var enemy_hull_id := "light_fighter"
 static var nav_thrusters := false
 static var loaded := false
+# Zero before the first sector roll, or after explicitly choosing Solar.
+static var sector_seed := 0
+static var sector_selected_in_menu := false
 
 # Tilt settings (degrees), saved on the device.
 const SETTINGS_PATH := "user://settings.cfg"

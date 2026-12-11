@@ -18,9 +18,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1795874508.6367726,
-    "seen": 1795877602.667896,
-    "ast_hash": "67d88e9d0760c3ba54c75dfd9551c1c5",
+    "mtime": 1797002433.3608959,
+    "seen": 1797002527.710633,
+    "ast_hash": "7a5bf3dc499a53d3ecd1d3f178773486",
     "semantic_hash": ""
   },
   "icon.svg": {
@@ -81,6 +81,12 @@
     "mtime": 1796560511.0496366,
     "seen": 1796590693.1632743,
     "ast_hash": "13753028c2fc1597edd69b3b032d362e",
+    "semantic_hash": ""
+  },
+  "docs/design/sector-blueprints.md": {
+    "mtime": 1797002672.1922286,
+    "seen": 1797002720.4126837,
+    "ast_hash": "d007b42ecadcc8cda02b0770511b46fa",
     "semantic_hash": ""
   }
 }

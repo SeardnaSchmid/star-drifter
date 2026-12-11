@@ -4,7 +4,7 @@ extends Resource
 # order for iteration, while callers resolve positions through `stop(id)` and
 # `stops_by_id` rather than treating indices as meaning.
 
-enum Kind { PORT, RELAY, ASTEROID_STATION, TEST_HUB, GATE }
+enum Kind { PORT, RELAY, ASTEROID_STATION, TEST_HUB, GATE, JUMP_HOLE }
 
 @export var id: String = ""
 # Map units: world position = LevelData.map_origin + pos * metres_per_map_unit.

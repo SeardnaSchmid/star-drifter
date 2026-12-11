@@ -4,13 +4,15 @@ extends RefCounted
 # and the pylons that make the relay rise above the horizon.
 
 static func build_waystation(flight, def) -> Dictionary:
-	var lane_data: Array = flight.link_lane(def.anchor_link)
-	if lane_data.is_empty():
-		push_warning("station_builder: link not found: ", def.anchor_link)
-		return {}
-	var entry: Vector3 = lane_data[0]
-	var lane: Vector3 = lane_data[1]
-	var position: Vector3 = entry + lane * def.along + lane.cross(Vector3.UP) * def.side
+	var position: Vector3 = flight.landmark_position(def)
+	if not def.anchor_link.is_empty():
+		var lane_data: Array = flight.link_lane(def.anchor_link)
+		if lane_data.is_empty():
+			push_warning("station_builder: link not found: ", def.anchor_link)
+			return {}
+		var entry: Vector3 = lane_data[0]
+		var lane: Vector3 = lane_data[1]
+		position = entry + lane * def.along + lane.cross(Vector3.UP) * def.side
 	# Tall enough to stand above the horizon from the chase camera: a spine
 	# tower, a vertical habitat wheel, long solar wings and a lit dock arm
 	# reaching towards the highway. Warm windows against the violet sky.
@@ -35,9 +37,7 @@ static func build_waystation(flight, def) -> Dictionary:
 	torus.rings = 64
 	torus.ring_segments = 10
 	wheel.mesh = torus
-	var wheel_material := StandardMaterial3D.new()
-	wheel_material.albedo_color = hull.lightened(0.1)
-	wheel.material_override = wheel_material
+	wheel.material_override = flight.hull_material(hull.lightened(0.1))
 	wheel.position = Vector3(0, 95, 0)
 	wheel.rotation = Vector3(PI * 0.5, 0.0, 0.0)
 	station.add_child(wheel)

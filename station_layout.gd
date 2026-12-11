@@ -2,10 +2,11 @@
 extends Node3D
 
 const LevelData := preload("res://levels/level_data.gd")
+const SectorGenerator := preload("res://levels/sector_generator.gd")
+const Session := preload("res://game_session.gd")
 const DEFAULT_LEVEL := "res://levels/sector_solar.tres"
 
-# The level this sector builds from; Phase 4 picks it from the session.
-# The .tscn markers are an editor preview only — the level data is the truth.
+# The editor previews the authored layout. At runtime the session owns the sector.
 var level: LevelData = null
 
 var preview := ImmediateMesh.new()
@@ -14,7 +15,7 @@ var last_positions := PackedVector3Array()
 func _ready() -> void:
 	set_process(Engine.is_editor_hint())
 	if level == null:
-		level = load(DEFAULT_LEVEL)
+		level = initial_level()
 	if Engine.is_editor_hint():
 		for station in level.stop_names():
 			var marker := get_node_or_null(NodePath(station)) as Marker3D
@@ -28,6 +29,20 @@ func _ready() -> void:
 		material.cull_mode = BaseMaterial3D.CULL_DISABLED
 		lines.material_override = material
 		add_child(lines, false, Node.INTERNAL_MODE_BACK)
+
+func initial_level() -> LevelData:
+	if Engine.is_editor_hint():
+		return load(DEFAULT_LEVEL)
+	for argument in OS.get_cmdline_user_args():
+		if not Session.sector_selected_in_menu and argument.begins_with("--seed="):
+			return SectorGenerator.generate(int(argument.trim_prefix("--seed=")))
+	if Session.sector_seed == 0 and not Session.sector_selected_in_menu:
+		var rng := RandomNumberGenerator.new()
+		rng.randomize()
+		Session.sector_seed = rng.randi_range(1, 1_000_000_000)
+	if Session.sector_seed != 0:
+		return SectorGenerator.generate(Session.sector_seed)
+	return load(DEFAULT_LEVEL)
 
 # World positions of the stops in metres: the level data, not the markers.
 func world_positions() -> PackedVector3Array:

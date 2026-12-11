@@ -5,6 +5,15 @@ extends RefCounted
 
 enum Kind { MAIN, RETRO, LATERAL, RCS, CARGO, ARMOR }
 const PLAYER_FRIGATE := "patrol_frigate"
+# Starter ship: an old tramp freighter with one big fixed gun bolted to the bow.
+const TRAMP_FREIGHTER := "tramp_freighter"
+const TRAMP_OUTLINE := [
+	Vector2(-0.34, -0.5), Vector2(0.34, -0.5), Vector2(0.5, -0.36),
+	Vector2(0.5, 0.42), Vector2(0.42, 0.5), Vector2(-0.42, 0.5),
+	Vector2(-0.5, 0.42), Vector2(-0.5, -0.36),
+]
+# Bow gun mount: fraction of length toward the bow (negative y = forward).
+const TRAMP_GUN_Y := -0.12
 const PATROL_OUTLINE := [
 	Vector2(-0.19, -0.5), Vector2(0.19, -0.5), Vector2(0.34, -0.36),
 	Vector2(0.5, -0.08), Vector2(0.46, 0.35), Vector2(0.34, 0.5),
@@ -26,11 +35,20 @@ const PLATFORMS := [
 	["heavy_fighter", "Heavy Fighter", "fighter", 32.0, 21.0, 146000.0, 3.2, 0.6, 0.45, 60.0, 55.0, 6.0, 8.0],
 	["frigate", "Fregatte", "frigate", 65.0, 27.0, 820000.0, 2.8, 0.73, 0.27, 24.0, 28.0, 7.0, 10.0],
 	[PLAYER_FRIGATE, "Patrouillenfregatte", PLAYER_FRIGATE, 38.0, 21.0, 180000.0, 18.0, 1.05, 0.70, 300.0, 158.0, 300.0, 375.0],
+	[TRAMP_FREIGHTER, "Packesel", TRAMP_FREIGHTER, 34.0, 17.0, 230000.0, 9.0, 0.55, 0.4, 60.0, 70.0, 150.0, 200.0],
 	["light_freighter", "Leichter Frachter", "freighter", 38.0, 20.0, 190000.0, 2.0, 0.5, 0.3, 28.0, 40.0, 7.0, 9.0],
 	["medium_freighter", "Mittlerer Frachter", "freighter", 75.0, 31.0, 680000.0, 1.3, 0.45, 0.25, 11.0, 28.0, 9.0, 12.0],
 	["heavy_freighter", "Schwerer Frachter", "freighter", 145.0, 57.0, 4200000.0, 0.9, 0.4, 0.22, 5.0, 18.0, 12.0, 15.0],
 	["superheavy_freighter", "Überschwerer Frachter", "freighter", 300.0, 100.0, 24000000.0, 0.6, 0.38, 0.2, 2.2, 12.0, 15.0, 20.0],
 ]
+
+# Hull the pilot starts in: tuning.cfg [ship] start_hull, read once per scene start.
+static func start_hull() -> String:
+	var file := ConfigFile.new()
+	var id := TRAMP_FREIGHTER
+	if file.load("res://tuning.cfg") == OK:
+		id = String(file.get_value("ship", "start_hull", id))
+	return id if id in [PLAYER_FRIGATE, TRAMP_FREIGHTER] else TRAMP_FREIGHTER
 
 static func module(kind: Kind, mass: float, force: float, pos: Vector2) -> Dictionary:
 	# pos: x = starboard, y = toward the bow (metres from the centre of mass).
@@ -49,7 +67,7 @@ static func build(id: String, nav_thrusters := false, loaded := false) -> Dictio
 	var length: float = p[3]
 	var beam: float = p[4]
 	var stock_mass: float = p[5]
-	var freighter: bool = p[2] == "freighter"
+	var freighter: bool = p[2] == "freighter" or id == TRAMP_FREIGHTER
 	var main: float = p[6] * stock_mass
 	var modules: Array[Dictionary] = []
 	modules.append(module(Kind.MAIN, stock_mass * 0.08, main, Vector2(0, -length * 0.45)))
@@ -116,6 +134,8 @@ static func build(id: String, nav_thrusters := false, loaded := false) -> Dictio
 # Mount position is a fraction of beam and length, followed by facing and traverse in degrees.
 static func weapon_mounts(id: String) -> Array:
 	match id:
+		TRAMP_FREIGHTER:
+			return [Vector4(0, TRAMP_GUN_Y, 0, 0)]
 		PLAYER_FRIGATE:
 			return [Vector4(-0.26, -0.19, 40, 100), Vector4(0.26, -0.19, -40, 100),
 				Vector4(-0.27, 0.23, 140, 105), Vector4(0.27, 0.23, -140, 105)]
@@ -128,8 +148,14 @@ static func weapon_mounts(id: String) -> Array:
 	return [Vector4(-0.36, -0.25, 90, 160), Vector4(0.36, -0.25, -90, 160),
 		Vector4(-0.36, 0.25, 90, 160), Vector4(0.36, 0.25, -90, 160)]
 
+static func outline(role: String) -> Array:
+	match role:
+		PLAYER_FRIGATE: return PATROL_OUTLINE
+		TRAMP_FREIGHTER: return TRAMP_OUTLINE
+	return BOW_OUTLINE
+
 static func hull_footprint(role: String, length: float, beam: float) -> Vector2:
-	if role == PLAYER_FRIGATE:
+	if role == PLAYER_FRIGATE or role == TRAMP_FREIGHTER:
 		return Vector2(beam, length)
 	return Vector2(beam * 0.52, length) if role == "fighter" else Vector2(beam * 0.63, length * 0.98)
 
@@ -138,13 +164,13 @@ static func hull_footprint(role: String, length: float, beam: float) -> Vector2:
 static func mass_properties(hull_mass: float, length: float, beam: float, role: String,
 		modules: Array[Dictionary]) -> Dictionary:
 	var dimensions := hull_footprint(role, length, beam)
-	var outline := PATROL_OUTLINE if role == PLAYER_FRIGATE else BOW_OUTLINE
+	var shape := outline(role)
 	var doubled_area := 0.0
 	var centroid_sum := Vector2.ZERO
 	var moment_sum := 0.0
-	for index in range(outline.size()):
-		var first: Vector2 = outline[index] * dimensions
-		var second: Vector2 = outline[(index + 1) % outline.size()] * dimensions
+	for index in range(shape.size()):
+		var first: Vector2 = shape[index] * dimensions
+		var second: Vector2 = shape[(index + 1) % shape.size()] * dimensions
 		var cross := first.cross(second)
 		doubled_area += cross
 		centroid_sum += (first + second) * cross
@@ -174,6 +200,15 @@ static func patrol_nozzles(length: float, beam: float) -> Array[Dictionary]:
 		{"at": Vector3(beam * 0.365, 0.05, -length * PATROL_RCS_ARM), "direction": Vector3.RIGHT, "radius": 0.62, "plume": 1.55},
 		{"at": Vector3(-beam * 0.475, 0.05, length * PATROL_RCS_ARM), "direction": Vector3.LEFT, "radius": 0.62, "plume": 1.55},
 		{"at": Vector3(beam * 0.475, 0.05, length * PATROL_RCS_ARM), "direction": Vector3.RIGHT, "radius": 0.62, "plume": 1.55},
+	]
+
+# Same order as the generic nozzles: main drive, retro, port jet, starboard jet.
+static func tramp_nozzles(length: float, beam: float) -> Array[Dictionary]:
+	return [
+		{"at": Vector3(0, 0.6, length * 0.5), "direction": Vector3.BACK, "radius": 2.0, "plume": 4.5},
+		{"at": Vector3(0, 0.2, -length * 0.5), "direction": Vector3.FORWARD, "radius": 0.8, "plume": 1.6},
+		{"at": Vector3(-beam * 0.5, 0.4, length * 0.05), "direction": Vector3.LEFT, "radius": 0.7, "plume": 1.5},
+		{"at": Vector3(beam * 0.5, 0.4, length * 0.05), "direction": Vector3.RIGHT, "radius": 0.7, "plume": 1.5},
 	]
 
 static func cargo_size(beam: float, length: float) -> Vector2:

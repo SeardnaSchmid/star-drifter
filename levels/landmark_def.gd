@@ -25,3 +25,4 @@ enum Kind { WRECK, WAYSTATION, BEACON }
 @export var seed: int = 0
 # Part name -> Colour; empty lets the builder use its stock palette.
 @export var palette: Dictionary = {}
+@export var hidden := false

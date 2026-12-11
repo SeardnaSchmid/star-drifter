@@ -30,6 +30,9 @@ func setup(owner_flight: Node) -> void:
 		var at: Vector3 = flight.stop_position(stop)
 		low = low.min(Vector2(at.x, at.z))
 		high = high.max(Vector2(at.x, at.z))
+	for at: Vector3 in flight.hidden_sites.values():
+		low = low.min(Vector2(at.x, at.z))
+		high = high.max(Vector2(at.x, at.z))
 	origin = low - Vector2.ONE * MARGIN
 	cells = Vector2i(((high - low + Vector2.ONE * MARGIN * 2.0) / CELL).ceil())
 	# White veil, opaque where unscanned; scanning clears the alpha.

@@ -44,7 +44,7 @@ func _init() -> void:
 # Hull silhouette in metres (x = starboard, y = toward the stern), padded to
 # OUTLINE_SIZE with repeated corners, which the shader skips as zero edges.
 static func silhouette(role: String, beam: float, length: float) -> PackedVector2Array:
-	var shape: Array = Catalog.PATROL_OUTLINE if role == Catalog.PLAYER_FRIGATE else Catalog.BOW_OUTLINE
+	var shape: Array = Catalog.outline(role)
 	var footprint := Catalog.hull_footprint(role, length, beam)
 	var points := PackedVector2Array()
 	for index in OUTLINE_SIZE:

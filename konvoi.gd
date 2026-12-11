@@ -134,6 +134,22 @@ var dev_menu := preload("res://dev_menu.gd").new()
 var sight_ranges := preload("res://sight_ranges.gd").new()
 var highway_view := preload("res://highway_view.gd").new()
 var gravity_radar := preload("res://gravity_radar.gd").new()
+var live_tuning := preload("res://live_tuning.gd").new()
+# tuning.cfg [ship]: hull the pilot starts in (read at scene start).
+var start_hull := Catalog.TRAMP_FREIGHTER
+var debug_overlay := preload("res://debug_overlay.gd").new()
+# Controller (tuning.cfg [controls]). LT brakes analog; held at a standstill
+# for pad_reverse_delay it turns into reverse thrust.
+var pad_reverse_speed := 3.0
+var pad_reverse_delay := 0.35
+var pad_brake_floor := 0.15
+var pad_reverse_time := 0.0
+# Mouse pulls the camera ahead of the ship (tuning.cfg [controls]); off keeps
+# the camera locked on the ship.
+var mouse_camera := false
+var survey_sites: Dictionary[String, Vector3] = {}
+var hidden_sites: Dictionary[String, Vector3] = {}
+var generated_map_extent := Rect2()
 var sector_survey := preload("res://sector_survey.gd").new()
 const MIN_VIEW_METRES := 46.0
 const OVERVIEW_METRES := 17600.0
@@ -150,9 +166,9 @@ var boost_button := Button.new()
 const BOOST_SECONDS := 2.0
 # Flight values the pilot tuned in for the patrol frigate; F4 starts from these.
 const FRIGATE_TUNING := {
-	"speed": 100.0, "turn": 93.0, "thrust": 50.0, "brake": 70.0, "cruise": 225.0,
-	"lateral": 15.1, "boost": 150.0, "zoom_near": 60.0, "zoom_far": 300.0, "thrust_view": 1.0,
-	"radar": 27.0, "scan": 30.0,
+	"speed": 100.0, "turn": 93.0, "thrust": 65.0, "brake": 100.0, "cruise": 225.0,
+	"lateral": 30.0, "reverse": 40.0, "boost": 200.0, "zoom_near": 275.0, "zoom_far": 275.0, "zoom_default": 275.0, "thrust_view": 1.0,
+	"radar": 20.0, "scan": 8.0,
 }
 const RECHARGE_SECONDS := 5.0
 var boost_charge := BOOST_SECONDS
@@ -169,6 +185,8 @@ const MANEUVER_RESPONSE := 3.0
 var cruise_charge_remaining := 0.0
 var cruise_enabled := false
 var cruise_braking := false
+# Newtonian by default: without input the ship keeps drifting. The assist
+# (Z / pad B) holds each axis at its stick speed and brakes when released.
 var maneuver_assist := false
 var launch_pointer := Vector2.INF
 var docked := true
@@ -198,7 +216,9 @@ var foreground_meshes: Array[MeshInstance3D] = []
 var faded_meshes: Dictionary[MeshInstance3D, StandardMaterial3D] = {}
 
 func apply_hull() -> void:
-	Session.hull_id = Catalog.PLAYER_FRIGATE
+	# live_tuning is not loaded yet; the start hull only takes effect on a fresh start.
+	start_hull = Catalog.start_hull()
+	Session.hull_id = start_hull
 	Session.nav_thrusters = false
 	Session.loaded = false
 	super()
@@ -211,14 +231,17 @@ func apply_hull() -> void:
 	var stock := {
 		"speed": cruise_speed_mps, "turn": max_turn_deg, "thrust": thrust_n / mass_kg,
 		"brake": 100.0, "cruise": CRUISE_SPEED,
-		"lateral": lateral_force_n / mass_kg, "boost": max_speed_mps,
+		"lateral": lateral_force_n / mass_kg, "reverse": reverse_force_n / mass_kg, "boost": max_speed_mps,
 		"zoom_near": maxf(FLIGHT_ZOOM_NEAR, minimum_view()), "zoom_far": FLIGHT_ZOOM_FAR,
-		"thrust_view": 1.0, "radar": 27.0, "scan": 30.0,
+		"zoom_default": FLIGHT_VIEW_METRES,
+		"thrust_view": 1.0, "radar": 20.0, "scan": 8.0,
 	}
 	if hull.id == Catalog.PLAYER_FRIGATE:
 		stock.merge(FRIGATE_TUNING, true)
 	tuning_panel.configure(profile, stock)
 	apply_flight_tuning(tuning_panel.values)
+	sync_tuning_file()
+	reset_flight_zoom()
 
 func apply_flight_tuning(values: Dictionary) -> void:
 	cruise_speed_mps = values["speed"]
@@ -227,13 +250,62 @@ func apply_flight_tuning(values: Dictionary) -> void:
 	hull_torque = tuning_base_torque * max_turn_deg / tuning_base_turn
 	thrust_n = float(values["thrust"]) * mass_kg
 	lateral_force_n = float(values["lateral"]) * mass_kg
+	reverse_force_n = float(values.get("reverse", reverse_force_n / mass_kg)) * mass_kg
 	brake_thrust_multiplier = 1.25 * float(values["brake"]) / 100.0
 	cruise_travel_speed = values["cruise"]
 	nozzles_show_real_thrust = values["thrust_view"] >= 0.5
-	gravity_radar.view_share = float(values["radar"]) / 100.0
-	gravity_radar.scan_interval = 1.0 / maxf(float(values["scan"]), 1.0)
+	# All of these live in tuning.cfg; F1 changes write there (store_tuning_file).
 	if not overview_selected:
 		combat_zoom = clamped_flight_zoom(combat_zoom)
+
+# F1 flight values that live in tuning.cfg [flight], by tuning-panel id.
+const FILE_FLIGHT_KEYS := ["speed", "turn", "thrust", "brake", "cruise", "lateral", "reverse", "boost",
+	"zoom_near", "zoom_far", "zoom_default", "thrust_view"]
+
+var applied_zoom_default := -1.0
+
+# Start view: zoom_default metres across, kept inside the near/far limits.
+func reset_flight_zoom() -> void:
+	combat_zoom = clamped_flight_zoom(float(tuning_panel.values["zoom_default"]) / camera_scale())
+
+# tuning.cfg is the source: copy [flight] and the radar ring/pulse into the F1
+# values (clamped to the panel's limits) and apply them.
+func sync_tuning_file() -> void:
+	if tuning_panel.values.is_empty():
+		return
+	var values: Dictionary = tuning_panel.values
+	for parameter in tuning_panel.PARAMETERS:
+		var id: String = parameter.id
+		if id in FILE_FLIGHT_KEYS and live_tuning.config.has_section_key(flight_section(), id):
+			values[id] = clampf(float(live_tuning.config.get_value(flight_section(), id)), parameter.min, parameter.max)
+	values["boost"] = maxf(values["speed"], values["boost"])
+	values["zoom_far"] = maxf(values["zoom_near"], values["zoom_far"])
+	values["radar"] = gravity_radar.view_share * 100.0
+	values["scan"] = gravity_radar.scan_hz
+	var previous_default := applied_zoom_default
+	apply_flight_tuning(values)
+	# The file's start zoom shows once it is first read and whenever it
+	# changes; otherwise the pilot's current zoom stays.
+	if live_tuning.config.has_section(flight_section()) and previous_default != values["zoom_default"]:
+		applied_zoom_default = values["zoom_default"]
+		if not overview_selected:
+			reset_flight_zoom()
+	if tuning_panel.visible:
+		tuning_panel.refresh()
+
+# Each player hull keeps its own flight values: [flight] for the patrol
+# frigate, [flight_tramp] for the starter freighter.
+func flight_section() -> String:
+	return "flight_tramp" if hull.id == Catalog.TRAMP_FREIGHTER else "flight"
+
+# Any F1 change goes back into tuning.cfg (comments and layout kept).
+func store_tuning_file(values: Dictionary) -> void:
+	for id in FILE_FLIGHT_KEYS:
+		live_tuning.store(flight_section(), id, snappedf(float(values[id]), 0.01))
+	gravity_radar.view_share = float(values["radar"]) / 100.0
+	gravity_radar.scan_hz = float(values["scan"])
+	live_tuning.store("radar", "view_share", snappedf(gravity_radar.view_share, 0.001))
+	live_tuning.store("radar", "scan_hz", gravity_radar.scan_hz)
 
 func camera_scale() -> float:
 	return (32.0 if mouse_flight else 22.0) * zoom
@@ -251,10 +323,20 @@ func camera_offset() -> Vector3:
 	return super() * maxf(1.0, camera.size / 115.0)
 
 func camera_look_ahead() -> Vector3:
+	if not mouse_camera:
+		return Vector3.ZERO
 	return super().limit_length(30.0)
 
 func update_camera(dt := 0.0) -> void:
-	combat_zoom = OVERVIEW_METRES / camera_scale() if overview_selected else clamped_flight_zoom(combat_zoom)
+	if overview_selected:
+		var span := OVERVIEW_METRES
+		if generated_map_extent.has_area():
+			var viewport_size := get_viewport().get_visible_rect().size
+			span = maxf(generated_map_extent.size.y, generated_map_extent.size.x * viewport_size.y / viewport_size.x)
+			span *= viewport_size.y / maxf(1, viewport_size.y - 150)
+		combat_zoom = span / camera_scale()
+	else:
+		combat_zoom = clamped_flight_zoom(combat_zoom)
 	# Top-down travel: the view widens with speed (highway_view.gd).
 	highway_view.update_share(self, dt)
 	var chosen_zoom := combat_zoom
@@ -265,6 +347,9 @@ func update_camera(dt := 0.0) -> void:
 	combat_zoom = chosen_zoom
 	if overview_selected:
 		var focus := port_position() + SECTOR_FOCUS
+		if generated_map_extent.has_area():
+			var center := generated_map_extent.get_center()
+			focus = Vector3(center.x, focus.y, center.y)
 		camera.position = focus + camera_offset()
 		camera.look_at(focus, Vector3.UP)
 	else:
@@ -281,7 +366,7 @@ func update_camera(dt := 0.0) -> void:
 
 # Pointer sideways from screen centre, -1 (left edge) .. 1 (right edge).
 func look_pointer() -> float:
-	if not pointer_in_view():
+	if not mouse_camera or not pointer_in_view():
 		return 0.0
 	var rect := get_viewport().get_visible_rect()
 	return clampf((get_viewport().get_mouse_position().x - rect.get_center().x) / (rect.size.x * 0.5), -1.0, 1.0)
@@ -411,6 +496,15 @@ func _ready() -> void:
 		else:
 			toggle_flight_mode())
 	refresh_mode_button()
+	hud.add_child(sector_survey)
+	hud.move_child(sector_survey, 0)
+	sector_survey.setup(self)
+	if not level.survey_routes.is_empty():
+		var origin := port_position()
+		generated_map_extent = Rect2(Vector2(origin.x, origin.z), Vector2.ZERO)
+		for at: Vector3 in survey_sites.values():
+			generated_map_extent = generated_map_extent.expand(Vector2(at.x, at.z))
+		generated_map_extent = generated_map_extent.grow(1800)
 	if mouse_flight:
 		mount_desktop_hud(hud, test_button, tuning_button)
 		update_navigation(0.0)
@@ -418,6 +512,18 @@ func _ready() -> void:
 		hud.add_child(pilot_hud)
 		pilot_hud.hide()
 		pilot_hud.set_process(false)
+	add_child(live_tuning)
+	live_tuning.bind("radar", gravity_radar)
+	live_tuning.bind("debug", debug_overlay)
+	live_tuning.bind("controls", self)
+	live_tuning.bind("boost", self)
+	live_tuning.bind("collision", impacts)
+	live_tuning.bind("hud", pilot_hud)
+	live_tuning.bind("ship", self)
+	live_tuning.bind("bow_gun", self)
+	live_tuning.reloaded.connect(sync_tuning_file)
+	tuning_panel.values_changed.connect(store_tuning_file)
+	sync_tuning_file()
 	add_child(dev_menu)
 	dev_menu.setup(self)
 	dev_menu.start_from_command_line()
@@ -430,9 +536,9 @@ func mount_desktop_hud(hud: CanvasLayer, test_button: Button, tuning_button: But
 	hud.add_child(gravity_radar)
 	hud.move_child(gravity_radar, 1)
 	gravity_radar.setup(self)
-	hud.add_child(sector_survey)
-	hud.move_child(sector_survey, 0)
-	sector_survey.setup(self)
+	hud.add_child(debug_overlay)
+	hud.move_child(debug_overlay, 1)
+	debug_overlay.setup(self)
 	for widget in [telemetry, status, mission_hint, test_button, tuning_button, overview_button,
 		hangar_button, restart_button, collision_lab_button, lock_button, nav_button,
 		vent_button, boost_button, mode_button, brake_button]:
@@ -450,7 +556,7 @@ func update_boost_display() -> void:
 	boost_button.modulate = Color.AQUAMARINE if boost_active else Color.WHITE
 
 func afterburner_power(dt: float, braking: bool) -> float:
-	var held := boost_button.button_pressed or (mouse_flight and Input.is_key_pressed(KEY_SHIFT)) or pad_held(JOY_BUTTON_LEFT_SHOULDER)
+	var held := boost_button.button_pressed or (mouse_flight and Input.is_key_pressed(KEY_SHIFT)) or pad_held(JOY_BUTTON_LEFT_STICK) or pad_held(JOY_BUTTON_LEFT_SHOULDER)
 	boost_active = held and not cruise_enabled and cruise_charge_remaining <= 0.0 and active_leg < 0 and not docked and not boost_empty and not braking and not needs_calibration and player_hp > 0
 	var power := 0.0
 	if boost_active:
@@ -464,20 +570,104 @@ func afterburner_power(dt: float, braking: bool) -> float:
 	update_boost_display()
 	return power
 
-# The afterburner is a short burst: once released, the hull counter-thrusts
-# back down to maneuver speed instead of keeping the extra speed.
+# Boost overrides the speed limiter; once released, the flight regulator takes
+# over again and counter-thrusts back down to maneuver speed.
+var limiter_brake := 1.0
+
 func settle_after_boost(dt: float) -> void:
 	if boost_active or cruise_enabled or cruise_braking or cruise_charge_remaining > 0.0 or active_leg >= 0:
 		return
 	var speed := velocity.length()
 	if speed <= cruise_speed_mps:
 		return
-	var decel := reverse_force_n * brake_thrust_multiplier / (mass_kg + extra_mass())
+	var decel := reverse_force_n * brake_thrust_multiplier * limiter_brake / (mass_kg + extra_mass())
 	velocity = velocity / speed * maxf(cruise_speed_mps, speed - decel * dt)
+	# The regulator overrides the throttle: show the retro jets firing.
+	show_nozzles(Vector2(0.0, -clampf(limiter_brake, 0.0, 1.0)), 0.0)
 
 func brake_requested() -> bool:
 	return super() or brake_button.button_pressed or (mouse_flight and Input.is_physical_key_pressed(KEY_C)) \
-		or (pad_active and pad_trigger(JOY_AXIS_TRIGGER_LEFT))
+		or (pad_brake_amount() > 0.0 and not pad_reversing())
+
+# Left trigger travel past its deadzone, 0..1.
+func pad_brake_amount() -> float:
+	if not pad_active:
+		return 0.0
+	return clampf(inverse_lerp(pad_trigger_deadzone, 1.0, Input.get_joy_axis(pad_device, JOY_AXIS_TRIGGER_LEFT)), 0.0, 1.0)
+
+func pad_reversing() -> bool:
+	return pad_reverse_time >= pad_reverse_delay
+
+# LT held while (nearly) stopped counts up to reverse; letting go resets it.
+func update_pad_reverse(dt: float) -> void:
+	if pad_brake_amount() <= 0.0:
+		pad_reverse_time = 0.0
+	elif pad_reversing() or velocity.length() <= pad_reverse_speed:
+		pad_reverse_time += dt
+	else:
+		pad_reverse_time = 0.0
+
+func pad_reverse_input() -> float:
+	return pad_brake_amount() if pad_reversing() else 0.0
+
+# The slot-th GATE stop of the level, falling back to the relay when the
+# sector has fewer gates than the route menu offers.
+func gate_stop_at(slot: int) -> int:
+	var seen := 0
+	for index in range(level.stops.size()):
+		if level.stops[index].kind == StopDef.Kind.GATE:
+			if seen == slot:
+				return index
+			seen += 1
+	return relay_index
+
+func route_destination(waypoint: Vector3) -> Vector3:
+	match route:
+		Route.HIGHWAY:
+			return waypoint
+		Route.PORT:
+			return assigned_berth()
+		Route.ASTEROID_STATION:
+			return asteroid_station
+		Route.WRECK_FIELD:
+			return wreck_field
+		Route.RELAY:
+			return relay_run.approach_point
+		Route.DEPOT:
+			return stop_position(gate_stop_at(0))
+		Route.NORTH_GATE:
+			return stop_position(gate_stop_at(1))
+		Route.EAST_GATE:
+			return stop_position(gate_stop_at(2))
+		Route.CONVOY:
+			return enemy.position
+		Route.TEST_BUOY:
+			return test_buoy_position()
+	return waypoint
+
+func route_label(next: int) -> String:
+	match route:
+		Route.HIGHWAY:
+			return "Plasmaring · Richtung %s" % STOPS[next]
+		Route.PORT:
+			return "%s · Innendock" % STOPS[port_index] if fits_berth(INNER_SHIP_LIMIT) else "%s · Außenanleger" % STOPS[port_index]
+		Route.ASTEROID_STATION:
+			return STOPS[asteroid_station_index]
+		Route.WRECK_FIELD:
+			return "Scannerkontakt · Wrackfeld"
+		Route.RELAY:
+			return "%s · Anflugbake" % STOPS[relay_index]
+		Route.DEPOT:
+			return STOPS[gate_stop_at(0)]
+		Route.NORTH_GATE:
+			return STOPS[gate_stop_at(1)]
+		Route.EAST_GATE:
+			return STOPS[gate_stop_at(2)]
+		Route.CONVOY:
+			return "Konvoi"
+		Route.TEST_BUOY:
+			return "%s · Boje B" % STOPS[test_hub_index]
+	return ""
 
 func cycle_route() -> void:
 	if not map_waypoint_name.is_empty():
@@ -582,7 +772,7 @@ func start_test_flight() -> void:
 	route = Route.TEST_BUOY
 	if overview_selected:
 		toggle_overview()
-	combat_zoom = FLIGHT_VIEW_METRES / camera_scale()
+	reset_flight_zoom()
 	update_camera()
 	refresh_dock_buttons()
 	update_navigation(0.0)
@@ -601,6 +791,7 @@ func close_test_bay() -> void:
 
 func _physics_process(dt: float) -> void:
 	if not test_bay.active:
+		update_pad_reverse(dt)
 		super(dt)
 
 func move_player(dt: float) -> void:
@@ -616,6 +807,9 @@ func move_player(dt: float) -> void:
 		active_leg = -1
 		highway_sync_remaining = 0.0
 	log_player_collision(collided, speed)
+
+func yaw_blocked(body: CharacterBody3D, before: Transform3D) -> bool:
+	return impacts.rotation_blocked(body, before)
 
 func move_piloted_ship(body: CharacterBody3D, dt: float, turn_rate: float) -> void:
 	impacts.move(body, dt, turn_rate)
@@ -696,15 +890,18 @@ func zoom_step(closer: bool) -> void:
 	update_desktop_input_mode()
 	refresh_overview_button()
 
-# Xbox layout. Sticks, triggers and bumpers are polled (flight.gd, afterburner, brake);
-# Y (target lock) falls through to flight.gd.
+# Xbox layout. Sticks, triggers and bumpers are polled (flight.gd, afterburner,
+# brake). RT thrust · LT brake/reverse · LS turn · LB / L3 boost · RS = fine thrust
+# (←→ strafe, ↑↓ slow forward/back) · D-pad ↑↓ zoom · RB fire · LB free (secondary weapon) · Y/View map · R3 target.
 func handle_pad_button(event: InputEventJoypadButton) -> bool:
 	match event.button_index:
 		JOY_BUTTON_START:
 			pilot_hud.help_visible = not pilot_hud.help_visible
 			update_desktop_input_mode()
-		JOY_BUTTON_BACK:
+		JOY_BUTTON_BACK, JOY_BUTTON_Y:
 			toggle_overview()
+		JOY_BUTTON_RIGHT_STICK:
+			cycle_target()
 		JOY_BUTTON_A:
 			if can_dock():
 				dock_ship()
@@ -733,8 +930,8 @@ func handle_pad_button(event: InputEventJoypadButton) -> bool:
 func combat_hint() -> String:
 	if mouse_flight:
 		if pad_active:
-			return "L-Stick drehen · RT Schub · LT Bremse · RB Feuer · X Cruise · Start Hilfe"
-		return "Maus · WASD    Loslassen bremst    X Cruise    Z Assistenz"
+			return "L-Stick drehen · RT Schub · LT Bremse/zurück · LB/L3 Boost · R-Stick Feinschub · RB Feuer · Y Karte · X Cruise · B Assistenz"
+		return "Maus · WASD    C bremst    X Cruise    Z Assistenz (Loslassen bremst)"
 	return "Neigen für Schub · Stick für den Bug · Bremsen halten"
 
 func encounter_hull() -> Dictionary:
@@ -763,6 +960,18 @@ func build_level() -> void:
 	build_sandbox_landmarks()
 	add_child(relay_run)
 	relay_run.build(self)
+	for index in range(level.stops.size()):
+		var site := level.stops[index]
+		survey_sites[site.id] = stop_position(index)
+		if site.kind == StopDef.Kind.JUMP_HOLE:
+			hidden_sites[site.id] = stop_position(index)
+	for landmark in level.landmarks:
+		var at := landmark_position(landmark)
+		if landmark.kind == LevelData.LandmarkDef.Kind.WAYSTATION:
+			at = relay_run.waystation
+		survey_sites[landmark.id] = at
+		if landmark.hidden:
+			hidden_sites[landmark.id] = at
 	add_child(highway_tunnel)
 	add_child(highway_view)
 	sight_ranges.register(enemy, sight_ranges.FREIGHTER)
@@ -976,6 +1185,20 @@ func build_sandbox_landmarks() -> void:
 	# a closed link burns orange, the rest aquamarine.
 	for index in range(level.stops.size()):
 		var kind: int = level.stops[index].kind
+		if kind == StopDef.Kind.JUMP_HOLE:
+			var rift := MeshInstance3D.new()
+			var rim := TorusMesh.new()
+			rim.inner_radius = 80
+			rim.outer_radius = 94
+			rift.mesh = rim
+			var glow := StandardMaterial3D.new()
+			glow.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			glow.albedo_color = Color("#9485e3")
+			rift.material_override = glow
+			add_child(rift)
+			rift.position = stop_position(index)
+			rift.rotation.x = PI * 0.3
+			continue
 		if kind != StopDef.Kind.RELAY and kind != StopDef.Kind.GATE:
 			continue
 		var position := stop_position(index)
@@ -1260,14 +1483,20 @@ func highway_entry_ring() -> HighwayRing:
 func flight_speed_limit() -> float:
 	if active_leg >= 0:
 		return HIGHWAY_SPEED
-	var powered_limit := travel_speed() if cruise_enabled or cruise_braking else super()
-	return maxf(powered_limit, impacts.bodies[ship].player_speed_after_hit)
+	if cruise_enabled or cruise_braking:
+		return maxf(travel_speed(), impacts.bodies[ship].player_speed_after_hit)
+	# No hard cap in maneuver flight: thrust stops at maneuver speed, boost
+	# suspends that limit, and the regulator (settle_after_boost) brakes back.
+	return INF
 
 func thrust_is_ship_relative() -> bool:
 	return cruise_enabled or super()
 
 func powered_speed_limit(boost: float) -> float:
-	return travel_speed() if cruise_enabled else super(boost)
+	if cruise_enabled:
+		return travel_speed()
+	# Boost suspends the maneuver limit; only the boost reserve ends it.
+	return INF if boost > 0.0 else cruise_speed_mps
 
 # Dust brightness anchored to the tuned speeds, so each flight mode has its
 # own look: maneuver 40 %, boost 60 %, cruise 70 %, full on the highway.
@@ -1338,8 +1567,12 @@ func advance_flight(dt: float, translation: Vector2, braking := false, turn_limi
 	var normal_braking := brake_thrust_multiplier
 	if cruise_braking:
 		brake_thrust_multiplier *= CRUISE_BRAKE / 1.25
-	# Without any thrust input the ship holds still: the nozzles brake it to a stop.
-	var idle_brake := mouse_flight and translation.is_zero_approx() and not cruise_enabled \
+	elif braking and pad_brake_amount() > 0.0 and not brake_button.button_pressed:
+		# Analog LT: partial pull, partial brake force.
+		brake_thrust_multiplier *= lerpf(pad_brake_floor, 1.0, pad_brake_amount())
+	# With the assist on and no thrust input the nozzles brake the ship to a
+	# stop; without it the ship drifts (Newtonian), only LT / C brakes.
+	var idle_brake := mouse_flight and maneuver_assist and translation.is_zero_approx() and not cruise_enabled \
 		and cruise_charge_remaining <= 0.0 and active_leg < 0 and player_hp > 0
 	var force := super(dt, translation, braking or cruise_braking or idle_brake, turn_limit)
 	brake_thrust_multiplier = normal_braking
@@ -1417,6 +1650,16 @@ func draw_overview_markers() -> void:
 				var closed_from := camera.unproject_position(stop(link.a))
 				var closed_to := camera.unproject_position(stop(link.b))
 				controls.draw_dashed_line(closed_from, closed_to, Color.SANDY_BROWN, 1.6, 8.0, true, true)
+			else:
+				draw_route_distance(stop(link.a), stop(link.b), color)
+		for pair in level.survey_routes:
+			if not site_discovered(pair[0]) or not site_discovered(pair[1]):
+				continue
+			var a := survey_sites[pair[0]]
+			var b := survey_sites[pair[1]]
+			var tint := Color("#d9bc86")
+			controls.draw_dashed_line(camera.unproject_position(a), camera.unproject_position(b), tint, 1.4, 6)
+			draw_route_distance(a, b, tint)
 		var wreck := camera.unproject_position(wreck_field)
 		controls.draw_circle(wreck, 22.0, Color(0.8, 0.53, 0.22, 0.15), true, -1.0, true)
 	if overview_selected and not pilot_hud.destination_name.is_empty():
@@ -1429,6 +1672,17 @@ func draw_overview_markers() -> void:
 		controls.draw_circle(point, 4.0, color)
 		controls.draw_string_outline(font, text_at, site.name, HORIZONTAL_ALIGNMENT_LEFT, -1.0, 13, 4, Color("#0c1726"))
 		controls.draw_string(font, text_at, site.name, HORIZONTAL_ALIGNMENT_LEFT, -1.0, 13, color)
+
+func site_discovered(id: String) -> bool:
+	return not hidden_sites.has(id) or sector_survey.explored(hidden_sites[id])
+
+func draw_route_distance(a: Vector3, b: Vector3, tint: Color) -> void:
+	var pixel := camera.unproject_position((a + b) * 0.5) + Vector2(4, -5)
+	if sector_map_bounds().has_point(pixel):
+		var km := "%.1f km" % (a.distance_to(b) / 1000)
+		var font := ThemeDB.fallback_font
+		controls.draw_string_outline(font, pixel, km, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, 4, Color("#0c1726"))
+		controls.draw_string(font, pixel, km, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, tint)
 
 func sector_map_bounds() -> Rect2:
 	return Rect2(Vector2(22, 38), controls.size - Vector2(44, 118))
@@ -1443,6 +1697,8 @@ func sector_map_sites() -> Array[Dictionary]:
 	var labels := STOPS + ["Wrackfeld", relay_run.wreck_name, relay_run.waystation_name, "Boje B", "Konvoi"]
 	var drawn_labels: Array[Vector2] = []
 	for index in range(points.size()):
+		if not site_discovered(labels[index]):
+			continue
 		if index == points.size() - 1 and not combat_active():
 			continue
 		var point := camera.unproject_position(points[index])
@@ -1592,7 +1848,7 @@ func register_hit(target: Node3D, start: Vector3, end: Vector3) -> void:
 
 func damage_target(target: Node3D) -> void:
 	if target == escort:
-		escort_hp = maxi(0, escort_hp - GUN_DAMAGE)
+		escort_hp = maxi(0, escort_hp - hit_damage)
 		if escort_hp == 0:
 			escort.hide()
 			escort.collision_layer = 0
@@ -1836,14 +2092,10 @@ func update_navigation(dt: float) -> void:
 	var opposite: int = legs[leg].opposite
 	var next: int = lane_stop(opposite) if opposite >= 0 else stops_by_id[legs[leg].to]
 	var waypoint := ring.position if active_leg < 0 else lane_exit(leg)
-	# The Route enum addresses this sector's stops by id.
-	var destination: Vector3 = [waypoint, assigned_berth(), asteroid_station, wreck_field,
-		relay_run.approach_point, stop("Kühlmitteldepot"), stop("Sprungtor Nord"), stop("Sperrtor Ost"),
-		enemy.position, test_buoy_position()][route]
-	var label: String = ["Plasmaring · Richtung %s" % STOPS[next],
-		"Solarhafen · Innendock" if fits_berth(INNER_SHIP_LIMIT) else "Solarhafen · Außenanleger",
-		"Asteroidenstation", "Scannerkontakt · Wrackfeld", "Relaisstation · Anflugbake", "Kühlmitteldepot",
-		"Sprungtor Nord", "Sperrtor Ost · Cruise", "Konvoi", "Testbucht · Boje B"][route]
+	# The Route enum addresses this sector's stops by role: the three gate
+	# routes take the level's GATE stops in data order.
+	var destination: Vector3 = route_destination(waypoint)
+	var label: String = route_label(next)
 	pilot_hud.destination = waypoint if active_leg >= 0 else destination
 	pilot_hud.destination_name = "Ausfahrt · %s" % STOPS[next] if active_leg >= 0 else label
 	pilot_hud.navigation_note = "F einfädeln" if ready_ring != null and mouse_flight else ""
@@ -1892,7 +2144,7 @@ func update_navigation(dt: float) -> void:
 	elif cruise_braking:
 		mode = "Cruise wird abgebremst"
 	elif mouse_flight:
-		mode = "Assistenz an" if maneuver_assist else "Direktschub"
+		mode = "Assistenz an" if maneuver_assist else "Newton (treibt)"
 	if active_leg >= 0:
 		telemetry.text = nav_status
 	else:
@@ -1914,9 +2166,10 @@ func update_navigation(dt: float) -> void:
 	# Off the highway only: the quiet highway stretch gets no new text.
 	if active_leg < 0 and relay_run.waystation_on_sensor(ship.position):
 		var station_range := ship.position.distance_to(relay_run.waystation)
-		telemetry.text += "\nSensorkontakt · %s %.1f km" % [relay_run.waystation_name, station_range / 1000.0]
+		var contact_name: String = relay_run.waystation_name if site_discovered(relay_run.waystation_name) else "Unbekanntes Signal"
+		telemetry.text += "\nSensorkontakt · %s %.1f km" % [contact_name, station_range / 1000.0]
 		if pilot_hud.navigation_note.is_empty():
-			pilot_hud.navigation_note = "%s · %.1f km" % [relay_run.waystation_name, station_range / 1000.0]
+			pilot_hud.navigation_note = "%s · %.1f km" % [contact_name, station_range / 1000.0]
 	pilot_hud.mode ="HIGHWAY" if active_leg >= 0 else mode.to_upper()
 	if mouse_flight and active_leg < 0 and route != Route.TEST_BUOY:
 		status.text = "SONNENSAUM · %s" % ("FREIFLUG" if not convoy_attacked else "GEFECHT")

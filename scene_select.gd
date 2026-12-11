@@ -86,7 +86,7 @@ func heading(text: String) -> Label:
 	return label
 
 func refresh() -> void:
-	var hull := Catalog.build(Catalog.PLAYER_FRIGATE)
+	var hull := Catalog.build(Catalog.start_hull())
 	var fixed := 0
 	var swiveling := 0
 	for mount: Vector4 in Catalog.weapon_mounts(hull.id):

@@ -1,4 +1,5 @@
 extends RefCounted
+const Flight := preload("res://flight.gd")
 # The highway's physical vocabulary: gate rings, truss bridges, energy
 # couplings and lane bands (docs/design/highway-tor.md). Geometry arrives
 # from the level's links; the global tuning defaults (ring radius, plate
@@ -33,10 +34,13 @@ static func ring_mesh(inner: float, outer: float) -> TorusMesh:
 static func paint(ctx: Ctx, color: Color, unshaded := false) -> StandardMaterial3D:
 	var key := color.to_html() + ("u" if unshaded else "")
 	if not ctx.palette.has(key):
-		var material := StandardMaterial3D.new()
-		material.albedo_color = color
+		var material: StandardMaterial3D
 		if unshaded:
+			material = StandardMaterial3D.new()
+			material.albedo_color = color
 			material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		else:
+			material = Flight.hull_material(color)
 		ctx.palette[key] = material
 	return ctx.palette[key]
 

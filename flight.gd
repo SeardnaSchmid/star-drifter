@@ -24,10 +24,17 @@ var max_turn_deg := 85.0
 var zoom := 1.0
 var exhaust: Array[Node3D] = []
 var exhaust_materials: Array[Array] = []
+var drive_light: OmniLight3D
 # true: nozzles show the thrust that really changes the velocity (quiet at the
 # speed cap); false: they show the pilot's input.
 var nozzles_show_real_thrust := true
 var yaw_rate := 0.0
+# Course prediction (debug line, radar warning): smoothed acceleration in the
+# ship's own frame, so thrust keeps pointing along the nose as it turns.
+var predicted_acceleration := Vector3.ZERO
+var prediction_previous_velocity := Vector3.ZERO
+# Smoothing of that acceleration (1/s): higher follows input changes faster.
+const PREDICTION_RESPONSE := 12.0
 var target_heading := 0.0
 # 2.5D arcade bank: the hull rolls into turns and leans against strafes, like
 # the wings of an old-school space shooter. Purely visual on the hull node;
@@ -49,7 +56,15 @@ var brake_thrust_multiplier := 1.0
 var mouse_flight := OS.has_feature("pc") and DisplayServer.get_name() != "headless"
 # Xbox controller (any SDL-mapped gamepad). The last device used owns the aim:
 # touching the pad hands it over, moving the mouse takes it back.
-const PAD_DEADZONE := 0.18
+# Live-tunable via tuning.cfg [controls]: stick deadzones, response curves
+# (1 = linear, 2 = finer round the centre) and the trigger deadzone.
+var pad_deadzone_left := 0.18
+var pad_deadzone_right := 0.18
+# Right stick up/down: fine forward/back thrust (docking), share of full thrust.
+var pad_fine_thrust := 0.35
+var pad_steer_curve := 1.5
+var pad_trigger_curve := 1.0
+var pad_trigger_deadzone := 0.08
 const PAD_TRIGGER := 0.35
 # Left stick turns the hull; full deflection asks for the full turn rate.
 const PAD_TURN_LEAD := PI / 2
@@ -143,6 +158,15 @@ const TRAVERSE_SPEED := 220.0 * PI / 180
 const FIRE_INTERVAL := 0.12
 var fire_cooldown := 0.0
 const SHOT_SPEED := 36.0
+# Starter freighter's single fixed bow gun (tuning.cfg [bow_gun]): slow, heavy
+# rounds instead of the frigate's four fast turrets. Speed is scaled by zoom
+# like SHOT_SPEED; recoil pushes the ship back by this many m/s per shot.
+var bow_gun_interval := 0.55
+var bow_gun_damage := 12
+var bow_gun_heat := 14.0
+var bow_gun_speed := 60.0
+var bow_gun_size := 2.2
+var bow_gun_recoil := 2.0
 const SHOT_LIFETIME := 1.8
 enum Recovery { INTERCEPT, RETURN, DELIVERED }
 var recovery := Recovery.INTERCEPT
@@ -157,14 +181,41 @@ const CAPTURE_HOLD := 0.45
 const DOCK_RADIUS := 2.5
 const DOCK_SPEED := 0.9
 
+# Painted metal plating: semi-metallic so it picks up the sky (space_light.gdshader),
+# with a shared world-space noise breaking up the roughness into worn patches.
+static var hull_wear: NoiseTexture2D
+
+static func hull_material(color: Color) -> StandardMaterial3D:
+	if hull_wear == null:
+		var noise := FastNoiseLite.new()
+		noise.frequency = 0.04
+		noise.fractal_octaves = 4
+		hull_wear = NoiseTexture2D.new()
+		hull_wear.noise = noise
+		hull_wear.seamless = true
+		# Remap to roughness 0.45-0.85: worn patches, never mirror-smooth.
+		var ramp := Gradient.new()
+		ramp.set_color(0, Color(0.45, 0.45, 0.45))
+		ramp.set_color(1, Color(0.85, 0.85, 0.85))
+		hull_wear.color_ramp = ramp
+		hull_wear.width = 256
+		hull_wear.height = 256
+	var material := StandardMaterial3D.new()
+	material.albedo_color = color
+	material.metallic = 0.45
+	material.metallic_specular = 0.6
+	material.roughness = 1.0
+	material.roughness_texture = hull_wear
+	material.uv1_triplanar = true
+	material.uv1_scale = Vector3.ONE * 0.05
+	return material
+
 func block(parent: Node3D, pos: Vector3, size: Vector3, color: Color) -> MeshInstance3D:
 	var part := MeshInstance3D.new()
 	var shape := BoxMesh.new()
 	shape.size = size
 	part.mesh = shape
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = color
-	part.material_override = mat
+	part.material_override = hull_material(color)
 	parent.add_child(part)
 	part.position = pos
 	return part
@@ -180,9 +231,19 @@ func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.1
 	plume.position = nozzle
 	plume.quaternion = Quaternion(Vector3.UP, direction)
 	var materials: Array[ShaderMaterial] = []
-	if hull.id == Catalog.PLAYER_FRIGATE and main:
+	if main:
+		# The torch lights its own stern and anything flying close behind.
+		drive_light = OmniLight3D.new()
+		drive_light.light_color = Color("#7fb8ff")
+		drive_light.omni_range = reach * 1.1
+		drive_light.omni_attenuation = 1.6
+		drive_light.shadow_enabled = false
+		drive_light.visible = false
+		ship.add_child(drive_light)
+		drive_light.position = nozzle + direction * reach * 0.12
+	if main and (hull.id == Catalog.PLAYER_FRIGATE or hull.id == Catalog.TRAMP_FREIGHTER):
 		# One thin pale streak per drive bell.
-		for offset: Vector2 in DRIVE_BELLS:
+		for offset: Vector2 in drive_bells():
 			var streak := CylinderMesh.new()
 			streak.height = reach
 			streak.bottom_radius = DRIVE_BELL_RADIUS * 0.7
@@ -202,7 +263,7 @@ func add_exhaust(nozzle: Vector3, direction: Vector3, reach: float, width := 0.1
 		exhaust.append(plume)
 		exhaust_materials.append(materials)
 		return
-	if hull.id == Catalog.PLAYER_FRIGATE:
+	if hull.id == Catalog.PLAYER_FRIGATE or hull.id == Catalog.TRAMP_FREIGHTER:
 		shader_material = ShaderMaterial.new()
 		shader_material.set_shader_parameter("plume_length", reach)
 		# Cold-gas thruster: a pale puff that widens as it leaves the nozzle.
@@ -281,8 +342,10 @@ func _ready() -> void:
 	apply_hull()
 	build_ship_visual(ship, hull)
 	turrets = build_weapon_mounts(ship, hull)
-	if hull.id == Catalog.PLAYER_FRIGATE:
-		for nozzle in Catalog.patrol_nozzles(length_m, beam_m):
+	if hull.id == Catalog.PLAYER_FRIGATE or hull.id == Catalog.TRAMP_FREIGHTER:
+		var nozzles := Catalog.patrol_nozzles(length_m, beam_m) if hull.id == Catalog.PLAYER_FRIGATE \
+			else Catalog.tramp_nozzles(length_m, beam_m)
+		for nozzle in nozzles:
 			add_exhaust(nozzle.at, nozzle.direction, nozzle.plume, nozzle.radius * (0.5 if nozzle.direction == Vector3.BACK else 0.38), nozzle.direction == Vector3.BACK)
 	else:
 		add_exhaust(Vector3.BACK * length_m / 2, Vector3.BACK, 1.2)
@@ -472,11 +535,7 @@ func hull_plate(parent: PhysicsBody3D, outline: PackedVector2Array, dimensions: 
 	surface.generate_normals()
 	var panel := MeshInstance3D.new()
 	panel.mesh = surface.commit()
-	var material := StandardMaterial3D.new()
-	material.albedo_color = color
-	material.metallic = 0.2
-	material.roughness = 0.6
-	panel.material_override = material
+	panel.material_override = hull_material(color)
 	parent.add_child(panel)
 	panel.position = pos
 	# Both the solver and the rendered panel use the same beveled outline.
@@ -543,6 +602,115 @@ func build_patrol_frigate(body: PhysicsBody3D, platform: Dictionary) -> void:
 		else:
 			build_patrol_nozzle(body, nozzle)
 
+# Starter freighter: a worn, boxy tramp hauler with containers strapped along
+# both sides of the spine and one oversized gun clamped on top of it.
+const TRAMP_DECK := 1.9
+const TRAMP_GUN_HEIGHT := 3.1
+
+func build_tramp_freighter(body: PhysicsBody3D, platform: Dictionary) -> void:
+	var length := float(platform.length)
+	var beam := float(platform.beam)
+	var outline := PackedVector2Array(Catalog.TRAMP_OUTLINE)
+	var dark := Color("#2b3036")
+	var plating := Color("#8d8064")
+	var worn := Color("#5d5a52")
+	var hazard := Color("#d9a43a")
+	hull_plate(body, outline, Vector3(beam, 3.0, length), Vector3(0, -0.4, 0), dark, 0.94)
+	hull_plate(body, outline, Vector3(beam * 0.9, 0.8, length * 0.94), Vector3(0, 1.5, 0), plating, 0.95)
+	# Blunt bow bumper and keel spine under the gun.
+	block(body, Vector3(0, 0.6, -length * 0.5), Vector3(beam * 0.66, 1.6, 1.1), worn)
+	block(body, Vector3(0, TRAMP_DECK + 0.25, -length * 0.08), Vector3(2.6, 0.5, length * 0.62), worn)
+	for side in [-1, 1]:
+		block(body, Vector3(side * beam * 0.36, 0.6, -length * 0.5 - 0.3), Vector3(beam * 0.12, 0.5, 0.5), hazard)
+		# Side rails and a hazard stripe along each flank.
+		block(body, Vector3(side * beam * 0.49, 0.9, 0), Vector3(0.5, 0.7, length * 0.8), worn)
+		block(body, Vector3(side * beam * 0.495, 0.95, -length * 0.3), Vector3(0.52, 0.3, length * 0.14), hazard)
+		var nav_color := Color("#ef8580") if side < 0 else Color("#81dec0")
+		ship_light(body, Vector3(side * beam * 0.5, 1.2, length * 0.1), Vector3(0.3, 0.25, 1.0), nav_color)
+		# Lateral jet pods.
+		block(body, Vector3(side * beam * 0.47, 0.4, length * 0.05), Vector3(1.2, 1.4, 1.8), dark)
+	# Containers from the cargo modules, in mismatched colours.
+	var cargo_dimensions := Catalog.cargo_size(beam, length)
+	var colors := [Color("#8c4b32"), Color("#3d6e74"), Color("#6d7377"), Color("#7b6a3a")]
+	var index := 0
+	for module in platform.modules:
+		if module.kind != Catalog.Kind.CARGO:
+			continue
+		var at := Vector3(module.pos.x, TRAMP_DECK + 1.1, -module.pos.y)
+		var size := Vector3(cargo_dimensions.x * 0.95, 2.2, cargo_dimensions.y * 0.92)
+		block(body, at, size, colors[index % colors.size()])
+		ship_collider(body, at, size)
+		for rib in [-1, 1]:
+			block(body, at + Vector3(0, 0.15, size.z * 0.36 * rib), Vector3(size.x * 1.03, 2.1, 0.18), worn)
+		index += 1
+	# Bridge block at the stern, windows facing the bow.
+	var bridge := Vector3(0, TRAMP_DECK + 1.5, length * 0.35)
+	block(body, bridge, Vector3(beam * 0.4, 3.0, length * 0.12), plating)
+	block(body, bridge + Vector3(0, 1.75, 0.4), Vector3(beam * 0.3, 0.5, length * 0.08), worn)
+	for window in [-1, 0, 1]:
+		ship_light(body, bridge + Vector3(window * 1.3, 0.8, -length * 0.061), Vector3(0.9, 0.35, 0.1), Color("#ffd99a"))
+	ship_light(body, bridge + Vector3(0, 2.15, 0.4), Vector3(0.3, 0.3, 0.3), Color("#ff6b5a"))
+	# Engine housing with two salvaged bells.
+	var nozzle: Dictionary = Catalog.tramp_nozzles(length, beam)[0]
+	var at_drive: Vector3 = nozzle.at
+	block(body, at_drive + Vector3(0, 0, -1.3), Vector3(beam * 0.5, 3.0, 2.6), dark)
+	block(body, at_drive + Vector3(0, 1.6, -1.4), Vector3(beam * 0.52, 0.2, 2.8), hazard)
+	var glow := StandardMaterial3D.new()
+	glow.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	set_drive_glow(glow, 0.0)
+	if body == ship:
+		drive_glow = glow
+	for offset: Vector2 in TRAMP_BELLS:
+		var bell_at := at_drive + Vector3(offset.x, offset.y, 0)
+		build_patrol_nozzle(body, {"at": bell_at, "direction": Vector3.BACK, "radius": 1.25})
+		var core := MeshInstance3D.new()
+		var disc := CylinderMesh.new()
+		disc.top_radius = 0.95
+		disc.bottom_radius = disc.top_radius
+		disc.height = 0.04
+		disc.radial_segments = 16
+		core.mesh = disc
+		core.material_override = glow
+		body.add_child(core)
+		core.position = bell_at - Vector3.BACK * 0.12
+		core.rotation.x = PI / 2
+
+# The big fixed gun: long barrel along the spine, sticking out past the bow,
+# held by welded brackets. Returns the turret node fire() launches from.
+func build_bow_gun(body: PhysicsBody3D, platform: Dictionary, mount: Vector4) -> Node3D:
+	var length := float(platform.length)
+	var dark := Color("#2b3036")
+	var gunmetal := Color("#4c5257")
+	var hazard := Color("#d9a43a")
+	var turret := Node3D.new()
+	body.add_child(turret)
+	turret.position = Vector3(0, TRAMP_GUN_HEIGHT, mount.y * length)
+	turret.set_meta("center", 0.0)
+	turret.set_meta("arc", 0.0)
+	var barrel_length := length * 0.5 + 6.0 + turret.position.z
+	turret.set_meta("muzzle", barrel_length)
+	# Breech, ammo box and recoil cylinders behind the mount.
+	block(turret, Vector3(0, 0, 2.4), Vector3(2.3, 1.7, 5.0), gunmetal)
+	block(turret, Vector3(1.75, -0.2, 2.8), Vector3(1.2, 1.2, 2.6), Color("#5d6b3d"))
+	for side in [-1, 1]:
+		block(turret, Vector3(side * 0.85, 0.55, -1.2), Vector3(0.35, 0.35, 4.0), dark)
+	var barrel_center := Vector3.FORWARD * barrel_length * 0.5
+	var barrel_size := Vector3(0.95, 0.95, barrel_length)
+	block(turret, barrel_center, barrel_size, gunmetal)
+	# Clamp rings, muzzle brake.
+	for ring_index in range(4):
+		block(turret, Vector3.FORWARD * (2.0 + ring_index * barrel_length * 0.22), Vector3(1.35, 1.35, 0.5), hazard if ring_index == 0 else dark)
+	block(turret, Vector3.FORWARD * (barrel_length - 0.7), Vector3(1.6, 1.2, 1.5), dark)
+	# Welded brackets down to the deck.
+	for z in [0.5, -4.5]:
+		block(body, Vector3(0, (TRAMP_DECK + TRAMP_GUN_HEIGHT) * 0.5 + 0.2, turret.position.z + z),
+			Vector3(1.8, TRAMP_GUN_HEIGHT - TRAMP_DECK, 0.6), dark)
+	var collider := ship_collider(body, Vector3.ZERO, barrel_size)
+	turret.set_meta("barrel_collider", collider)
+	turret.set_meta("barrel_center", barrel_center)
+	sync_barrel_collider(turret)
+	return turret
+
 func build_patrol_nozzle(body: Node3D, nozzle: Dictionary) -> void:
 	var at: Vector3 = nozzle.at
 	var direction: Vector3 = nozzle.direction
@@ -572,6 +740,11 @@ func build_patrol_nozzle(body: Node3D, nozzle: Dictionary) -> void:
 const DRIVE_BELLS := [Vector2(-1.9, -0.75), Vector2(0, -0.75), Vector2(1.9, -0.75),
 	Vector2(-1.9, 0.75), Vector2(0, 0.75), Vector2(1.9, 0.75)]
 const DRIVE_BELL_RADIUS := 0.74
+# Starter freighter: two big salvaged bells side by side.
+const TRAMP_BELLS := [Vector2(-1.7, 0), Vector2(1.7, 0)]
+
+func drive_bells() -> Array:
+	return TRAMP_BELLS if hull.id == Catalog.TRAMP_FREIGHTER else DRIVE_BELLS
 # Shared by the player's bells so thrust can light them (see show_nozzles).
 var drive_glow: StandardMaterial3D
 
@@ -609,6 +782,9 @@ func set_drive_glow(material: StandardMaterial3D, power: float) -> void:
 func build_ship_visual(body: PhysicsBody3D, platform: Dictionary, hostile := false) -> void:
 	if platform.id == Catalog.PLAYER_FRIGATE:
 		build_patrol_frigate(body, platform)
+		return
+	if platform.id == Catalog.TRAMP_FREIGHTER:
+		build_tramp_freighter(body, platform)
 		return
 	var length_m := float(platform.length)
 	var beam_m := float(platform.beam)
@@ -796,9 +972,18 @@ static func add_mood_lights(parent: Node) -> void:
 
 static func mood_environment() -> Environment:
 	var environment := Environment.new()
-	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	environment.ambient_light_color = Color("#3e5a94")
-	environment.ambient_light_energy = 0.16
+	# Ambient and reflections come from a lighting-only sky; the visible backdrop
+	# stays the canvas layer (BG_CANVAS), so this sky is never drawn.
+	var light_sky := ShaderMaterial.new()
+	light_sky.shader = preload("res://space_light.gdshader")
+	environment.sky = Sky.new()
+	environment.sky.sky_material = light_sky
+	environment.sky.radiance_size = Sky.RADIANCE_SIZE_256
+	environment.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	environment.ambient_light_energy = 1.0
+	environment.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	# Filmic over AgX: AgX dulls the unshaded plumes unless every emissive is
+	# pushed into HDR (compared with tools/ship_preview --tonemap=agx).
 	environment.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	environment.tonemap_exposure = 1.05
 	# Bloom only for what outshines lit hull: nozzles, lamps, plumes.
@@ -850,16 +1035,21 @@ func camera_look_ahead() -> Vector3:
 	return lead.limit_length(camera.size * POINTER_LOOK_MAX)
 
 # Stick with a radial deadzone, rescaled to 0..1 past it. Screen axes (y down).
-func pad_stick(x_axis: JoyAxis, y_axis: JoyAxis) -> Vector2:
+func pad_stick(x_axis: JoyAxis, y_axis: JoyAxis, deadzone := 0.18, curve := 1.0) -> Vector2:
 	var raw := Vector2(Input.get_joy_axis(pad_device, x_axis), Input.get_joy_axis(pad_device, y_axis))
 	var length := raw.length()
-	if length < PAD_DEADZONE:
+	if length < deadzone:
 		return Vector2.ZERO
-	return raw / length * minf(1.0, (length - PAD_DEADZONE) / (1.0 - PAD_DEADZONE))
+	return raw / length * pow(minf(1.0, (length - deadzone) / (1.0 - deadzone)), maxf(curve, 0.1))
 
 # Right trigger travel past a small deadzone, 0..1.
 func pad_throttle() -> float:
-	return clampf(inverse_lerp(0.08, 1.0, Input.get_joy_axis(pad_device, JOY_AXIS_TRIGGER_RIGHT)), 0.0, 1.0)
+	var travel := clampf(inverse_lerp(pad_trigger_deadzone, 1.0, Input.get_joy_axis(pad_device, JOY_AXIS_TRIGGER_RIGHT)), 0.0, 1.0)
+	return pow(travel, maxf(pad_trigger_curve, 0.1))
+
+# Reverse thrust from the pad (levels with LT reverse override this).
+func pad_reverse_input() -> float:
+	return 0.0
 
 func pad_trigger(axis: JoyAxis) -> bool:
 	return Input.get_joy_axis(pad_device, axis) > PAD_TRIGGER
@@ -906,6 +1096,21 @@ func update_camera(dt := 0.0) -> void:
 func dust_glow(speed: float) -> float:
 	return clampf(speed / maxf(max_speed_mps, 1.0), 0.0, 1.0)
 
+# L: start a fresh copy of the game with the same command line and quit this
+# one, so every script, scene and asset changed on disk is loaded anew.
+func relaunch() -> void:
+	var args := OS.get_cmdline_args()
+	# Godot drops --path from this list; name the project folder explicitly.
+	if not args.has("--path"):
+		args = PackedStringArray(["--path", ProjectSettings.globalize_path("res://")]) + args
+	var user_args := OS.get_cmdline_user_args()
+	if not user_args.is_empty():
+		args.append("--")
+		args.append_array(user_args)
+	print("RELAUNCH ", OS.get_executable_path(), " ", " ".join(args))
+	OS.create_process(OS.get_executable_path(), args)
+	get_tree().quit()
+
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventJoypadButton and event.pressed:
 		pad_device = event.device
@@ -922,7 +1127,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			fire()
 		elif event.physical_keycode == KEY_Q:
 			cycle_target()
-		elif event.physical_keycode == KEY_L or event.physical_keycode == KEY_ESCAPE:
+		elif event.physical_keycode == KEY_L:
+			relaunch()
+		elif event.physical_keycode == KEY_ESCAPE:
 			open_scene_select()
 
 # --- Turret and target lock (same in every level). ---
@@ -951,6 +1158,9 @@ func build_weapon_mounts(body: PhysicsBody3D, platform: Dictionary) -> Array[Nod
 	var height := 0.65 * sqrt(float(platform.length) / 2.8)
 	var result: Array[Node3D] = []
 	for mount: Vector4 in Catalog.weapon_mounts(platform.id):
+		if platform.id == Catalog.TRAMP_FREIGHTER:
+			result.append(build_bow_gun(body, platform, mount))
+			continue
 		var turret := Node3D.new()
 		body.add_child(turret)
 		var beam: float = platform.beam
@@ -1030,26 +1240,40 @@ func draw_ring() -> void:
 			ring.draw_arc(point, 10, 0, TAU, 24, color, 1.5, true)
 			ring.draw_rect(Rect2(pixel - Vector2(12, 12), Vector2(24, 24)), color, false, 1.5)
 
+func has_bow_gun() -> bool:
+	return hull.id == Catalog.TRAMP_FREIGHTER
+
+func player_shot_speed() -> float:
+	return bow_gun_speed if has_bow_gun() else SHOT_SPEED
+
 func fire() -> void:
 	if fire_cooldown > 0 or not combat_active() or standby or needs_calibration:
 		return
-	fire_cooldown = FIRE_INTERVAL
+	fire_cooldown = bow_gun_interval if has_bow_gun() else FIRE_INTERVAL
 	for turret in turrets:
 		launch(turret, turret.get_meta("muzzle"), false)
+	if has_bow_gun():
+		velocity += ship.global_basis.z.normalized() * bow_gun_recoil
+		ship.velocity = velocity
 
 func launch(source: Node3D, muzzle: float, hostile: bool) -> void:
 	var direction := -source.global_basis.z.normalized()
 	var color := Color.ORANGE_RED if hostile else Color.GOLD
-	var shot := block(self, source.global_position + direction * muzzle, Vector3(0.16, 0.16, 0.7) * zoom, color)
+	var heavy := not hostile and has_bow_gun()
+	var size := Vector3(0.16, 0.16, 0.7) * zoom * (bow_gun_size if heavy else 1.0)
+	var shot := block(self, source.global_position + direction * muzzle, size, Color("#ffcf6b") if heavy else color)
 	shot.position.y = ship.position.y
 	shot.global_basis = source.global_basis.orthonormalized()
 	if hostile:
 		shot.add_to_group("enemy_shots")
+	elif heavy:
+		shot.set_meta("speed", bow_gun_speed)
+		shot.set_meta("damage", bow_gun_damage)
 	shots[shot] = SHOT_LIFETIME
 
 func update_shots(dt: float) -> void:
 	for shot: MeshInstance3D in shots.keys():
-		shot.position -= shot.basis.z * SHOT_SPEED * zoom * dt
+		shot.position -= shot.basis.z * float(shot.get_meta("speed", SHOT_SPEED)) * zoom * dt
 		shots[shot] -= dt
 		if shots[shot] <= 0:
 			shots.erase(shot)
@@ -1189,10 +1413,14 @@ func _physics_process(dt: float) -> void:
 	var keys := Vector2(int(right) - int(left), int(accelerate) - int(reverse))
 	var pad_turn := 0.0
 	if pad_active:
-		# RT = throttle (analog), right stick sideways = lateral thrust, left stick = turn.
-		pad_turn = pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y).x
-		var strafe := pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y).x
-		keys = (keys + Vector2(strafe, pad_throttle())).limit_length()
+		# RT = throttle (analog), LT at a standstill = reverse, left stick
+		# sideways = turn (up/down unused), right stick sideways = lateral
+		# thrust (up/down zooms, see konvoi.gd).
+		var left_stick := pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, pad_deadzone_left, pad_steer_curve)
+		pad_turn = left_stick.x
+		var right_stick := pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, pad_deadzone_right)
+		var fine := -right_stick.y * pad_fine_thrust
+		keys = (keys + Vector2(right_stick.x, pad_throttle() - pad_reverse_input() + fine)).limit_length()
 	var translation := keys if mouse_flight else (tilt_input + keys).limit_length()
 	var braking := standby or brake_requested()
 	var turn_limit := deg_to_rad(max_turn_deg)
@@ -1255,6 +1483,7 @@ func _physics_process(dt: float) -> void:
 		velocity = Vector3.ZERO
 	move_player(dt)
 	velocity.y = 0
+	track_acceleration(dt)
 	elapsed += dt
 	update_camera(dt)
 	update_level(dt)
@@ -1264,6 +1493,37 @@ func _physics_process(dt: float) -> void:
 	elif needs_calibration:
 		status.text = "Warte auf den Lagesensor …" if sensor_wait >= 1 else "Grundhaltung einnehmen"
 	update_calibration_overlay()
+
+func track_acceleration(dt: float) -> void:
+	if dt <= 0.0:
+		return
+	var measured := (velocity - prediction_previous_velocity) / dt
+	prediction_previous_velocity = velocity
+	measured.y = 0.0
+	var local := ship.basis.inverse() * measured
+	predicted_acceleration = predicted_acceleration.lerp(local, 1.0 - exp(-PREDICTION_RESPONSE * dt))
+
+# Where the ship will be over the next `seconds`, one point per `step` (first
+# point = now): current velocity, measured acceleration turning with the
+# current yaw rate, speed capped as in flight. Heading at point i is
+# ship.rotation.y + yaw_rate * i * step. Knows nothing of future input,
+# gravity wells or collisions.
+func predicted_path(seconds: float, step: float) -> PackedVector3Array:
+	var points := PackedVector3Array()
+	var position := ship.position
+	var moving := velocity
+	var limit := maxf(flight_speed_limit(), moving.length())
+	step = maxf(step, 0.005)
+	points.append(position)
+	var t := 0.0
+	while t < seconds - 0.0001:
+		var turned := Basis(Vector3.UP, yaw_rate * t) * ship.basis
+		moving = (moving + turned * predicted_acceleration * step).limit_length(limit)
+		moving.y = 0.0
+		position += moving * step
+		t += step
+		points.append(position)
+	return points
 
 func move_player(_dt: float) -> void:
 	ship.velocity = velocity
@@ -1315,6 +1575,13 @@ func thrust_is_ship_relative() -> bool:
 func powered_speed_limit(boost: float) -> float:
 	return lerpf(cruise_speed_mps, max_speed_mps, boost)
 
+# Main-engine thrust factor while boost is held (forward input only).
+var boost_thrust := 3.0
+
+# Levels with a collision model refuse turns that grind the hull into a wall.
+func yaw_blocked(_body: CharacterBody3D, _before: Transform3D) -> bool:
+	return false
+
 func afterburner_power(_dt: float, _braking: bool) -> float:
 	return 0.0
 
@@ -1333,11 +1600,16 @@ func advance_flight(dt: float, translation: Vector2, braking := false, turn_limi
 	var previous_yaw_rate := yaw_rate
 	yaw_rate = move_toward(yaw_rate, desired_rate, angular_accel * dt)
 	var step := yaw_rate * dt
+	var before_turn := ship.transform
 	if signf(step) == signf(remaining) and absf(step) >= absf(remaining):
 		ship.rotation.y = target_heading
 		yaw_rate = 0
 	else:
 		ship.rotate_y(step)
+	if not is_zero_approx(step) and yaw_blocked(ship, before_turn):
+		# The hull would turn into a wall: hold the heading, stop the turn.
+		ship.transform = before_turn
+		yaw_rate = 0
 
 	# Wings roll with the turn rate; a full strafe leans the hull the other way.
 	var bank_target := clampf(yaw_rate / maxf(deg_to_rad(max_turn_deg), 0.001), -1.0, 1.0)
@@ -1358,7 +1630,10 @@ func advance_flight(dt: float, translation: Vector2, braking := false, turn_limi
 		translation = nozzles / maxf(1.0, maxf(absf(nozzles.x), absf(nozzles.y)))
 	var boost := afterburner_power(dt, braking)
 	if boost > 0.0:
-		translation.y = lerpf(translation.y, 3.0, boost)
+		# Boost overrides the speed limiter instead of flying itself: the pilot's
+		# own forward input drives the ship, with the main engine pushed harder.
+		if translation.y > 0.0:
+			translation.y *= lerpf(1.0, boost_thrust, boost)
 	elif not braking:
 		translation = assisted_translation(translation, dt)
 	var yaw_command := 0.0
@@ -1391,6 +1666,10 @@ func show_nozzles(command: Vector2, yaw_command: float) -> void:
 		nozzle_power = [command.y, -command.y, command.x, -command.x]
 	if drive_glow:
 		set_drive_glow(drive_glow, maxf(nozzle_power[0], 0.0))
+	if drive_light:
+		var drive := maxf(nozzle_power[0], 0.0)
+		drive_light.visible = drive > 0.01
+		drive_light.light_energy = 2.2 * sqrt(drive)
 	for index in range(exhaust.size()):
 		var power: float = nozzle_power[index]
 		var plume := exhaust[index]

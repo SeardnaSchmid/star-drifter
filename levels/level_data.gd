@@ -24,6 +24,8 @@ const SpawnDef := preload("res://levels/spawn_def.gd")
 
 @export var stops: Array[StopDef] = []
 @export var links: Array[LinkDef] = []
+# Survey routes join named sites reached in free flight. They have no highway rings.
+@export var survey_routes: Array[PackedStringArray] = []
 @export var fields: Array[FieldDef] = []
 @export var landmarks: Array[LandmarkDef] = []
 @export var traffic: Array[TrafficDef] = []

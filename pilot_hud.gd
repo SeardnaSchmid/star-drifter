@@ -35,6 +35,12 @@ var destination_name := ""
 var navigation_note := ""
 var mode := ""
 var help_visible := false
+# Speed readout under the ship (tuning.cfg [hud]): number size px, unit size px,
+# distance below the ship px, opacity 0–1.
+var speed_size := 13.0
+var speed_unit_size := 9.0
+var speed_offset := 46.0
+var speed_alpha := 0.75
 var surface := StyleBoxFlat.new()
 # Discovery memory: a point of interest stays "?" on the near radar until the
 # pilot has actually seen it on screen. `seen` remembers the sighting for the
@@ -250,8 +256,8 @@ func distance_to_destination() -> String:
 	return "%.2f km" % (distance / 1000.0) if distance >= 1000.0 else "%.0f m" % distance
 
 func draw_map_caption() -> void:
-	var box := Rect2(18, size.y - 78, 298, 60)
-	panel(box, "SEKTORKARTE")
+	var box := Rect2(18, size.y - 78, minf(400, size.x - 36), 60)
+	panel(box, "SEKTORKARTE · " + flight.level.display_name)
 	text_at(box.position + Vector2(12, 44), "%s · %s" % [destination_name, distance_to_destination()], CYAN, 13, 276)
 
 func draw_shorthelp() -> void:
@@ -264,15 +270,15 @@ func draw_shorthelp() -> void:
 		["KARTE & SYSTEME", "Tab · Sektorkarte öffnen / schließen", "Linksklick auf Karte · Ziel wählen",
 			"Rechtsklick auf Karte · Temporärer Wegpunkt", "N · Nav-Ziel wechseln", "Q · Ziel aufschalten",
 			"Maus 1 · Feuer", "V · Geschütze entlüften", "T / Shift+T · Testflug / Kollisionstest",
-			"L · Hangar / Esc · Fenster schließen", "F1 · Menü (Flugwerte, Anzeige, Tests) / F4 · Szenen"],
+			"L · Spiel neu laden / Esc · Hangar, Fenster schließen", "F1 · Menü (Flugwerte, Anzeige, Tests) / F4 · Szenen"],
 	]
 	if flight.pad_active:
 		columns = [
 			["FLUG · CONTROLLER", "Linker Stick ←→ · Bug drehen", "RT · Schub vorwärts (stufenlos)", "Rechter Stick ←→ · Seitenschub",
-				"LT halten · Bremsen / Highway verlassen", "Ohne Schub · Automatisch bremsen", "X · Abdocken oder Cruise",
-				"A · Andocken oder Highway einfädeln", "LB halten · Nachbrenner (vorläufig)", "B · Assistenz umschalten"],
-			["KARTE & SYSTEME", "View · Sektorkarte öffnen / schließen", "Y · Nächstes Ziel aufschalten",
-				"RB · Feuer", "Steuerkreuz ↑↓ · Flugzoom", "Steuerkreuz ← · Geschütze entlüften", "Steuerkreuz → · Nav-Ziel wechseln",
+				"Rechter Stick ↑↓ · Feinschub vor/zurück", "LT · Bremsen (stufenlos)", "LT im Stand halten · Rückwärts",
+				"L3 halten · Nachbrenner", "X · Abdocken oder Cruise", "A · Andocken oder Highway einfädeln", "B · Assistenz umschalten"],
+			["KARTE & SYSTEME", "Y / View · Sektorkarte öffnen / schließen", "R3 · Nächstes Ziel aufschalten",
+				"RB · Feuer / LB · (Sekundärwaffe, später)", "Steuerkreuz ↑↓ · Flugzoom", "Steuerkreuz ← · Geschütze entlüften", "Steuerkreuz → · Nav-Ziel wechseln",
 				"Start · Kurzhilfe / B · Schließen", "Maus bewegen · zurück zur Maus"],
 		]
 	for column in range(columns.size()):
@@ -295,10 +301,19 @@ func draw_shorthelp() -> void:
 func draw_flight_cues(_contacts: Array[Contact]) -> void:
 	var center: Vector2 = flight.camera.unproject_position(flight.ship.position)
 	var speed: float = flight.velocity.length()
-	var point := Vector2(center.x - 54.0, minf(center.y + 60.0, size.y - 90.0))
-	var label := "%.0f m/s" % speed
-	draw_string_outline(ThemeDB.fallback_font, point, label, HORIZONTAL_ALIGNMENT_CENTER, 108, 18, 3, Color("#080d17"))
-	text_at(point, label, INK, 18, 108, HORIZONTAL_ALIGNMENT_CENTER)
+	# Small, quiet number with a smaller unit, centred under the hull.
+	var font := ThemeDB.fallback_font
+	var number := "%d" % roundi(speed)
+	var unit := " m/s"
+	var number_width := font.get_string_size(number, HORIZONTAL_ALIGNMENT_LEFT, -1, int(speed_size)).x
+	var unit_width := font.get_string_size(unit, HORIZONTAL_ALIGNMENT_LEFT, -1, int(speed_unit_size)).x
+	var point := Vector2(center.x - (number_width + unit_width) * 0.5, minf(center.y + speed_offset, size.y - 90.0))
+	var shadow := Color("#080d17", 0.8 * speed_alpha)
+	draw_string_outline(font, point, number, HORIZONTAL_ALIGNMENT_LEFT, -1, int(speed_size), 2, shadow)
+	draw_string(font, point, number, HORIZONTAL_ALIGNMENT_LEFT, -1, int(speed_size), Color(INK, speed_alpha))
+	var unit_point := point + Vector2(number_width, 0)
+	draw_string_outline(font, unit_point, unit, HORIZONTAL_ALIGNMENT_LEFT, -1, int(speed_unit_size), 2, shadow)
+	draw_string(font, unit_point, unit, HORIZONTAL_ALIGNMENT_LEFT, -1, int(speed_unit_size), Color(QUIET, speed_alpha))
 
 # Firing solution: where a shot loosed right now will meet a locked hostile,
 # iterated twice so the lead converges even at short range. Fly the nose so the
@@ -307,7 +322,7 @@ func draw_lead_marker() -> void:
 	var target: CharacterBody3D = flight.locked
 	if target == null or not flight.combat_active() or not flight.is_hostile(target):
 		return
-	var shot_speed: float = flight.SHOT_SPEED * flight.zoom
+	var shot_speed: float = flight.player_shot_speed() * flight.zoom
 	if shot_speed <= 0.0:
 		return
 	var muzzle: Vector3 = flight.ship.to_global(Vector3(0, 0.5, -0.7 * flight.zoom))

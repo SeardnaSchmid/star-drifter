@@ -6,6 +6,8 @@ const FREIGHTER_HP := 300
 # Damage per hit: own guns are many and fast, enemy guns are slow.
 const GUN_DAMAGE := 1
 const ENEMY_DAMAGE := 5
+# Damage of the shot being resolved right now (the bow gun hits harder).
+var hit_damage := GUN_DAMAGE
 # Damage taken before an enemy fighter breaks off.
 const EVADE_DAMAGE := 30
 const SHIELD_HALF_ARC := PI / 3.0
@@ -116,7 +118,7 @@ func fire() -> void:
 	if not player_systems.ready() or fire_cooldown > 0 or not combat_active() or standby or needs_calibration:
 		return
 	super()
-	player_systems.add_heat(5.5)
+	player_systems.add_heat(bow_gun_heat if has_bow_gun() else 5.5)
 
 func systems_for(body: Node3D) -> CombatSystems:
 	return player_systems if body == ship else enemy_systems
@@ -190,7 +192,7 @@ func update_shots(dt: float) -> void:
 	for shot: MeshInstance3D in shots.keys():
 		var hostile := shot.is_in_group("enemy_shots")
 		var start := shot.position
-		shot.position -= shot.basis.z * (ENEMY_SHOT_SPEED if hostile else SHOT_SPEED) * zoom * dt
+		shot.position -= shot.basis.z * (ENEMY_SHOT_SPEED if hostile else float(shot.get_meta("speed", SHOT_SPEED))) * zoom * dt
 		var target := projectile_target(start, shot.position, hostile)
 		var hit := target != null
 		shots[shot] -= dt
@@ -198,6 +200,7 @@ func update_shots(dt: float) -> void:
 			shots.erase(shot)
 			shot.queue_free()
 		if hit:
+			hit_damage = int(shot.get_meta("damage", GUN_DAMAGE))
 			register_hit(target, start, shot.position)
 			if player_hp == 0 or enemy_hp == 0:
 				break
@@ -254,7 +257,7 @@ func damage_target(target: Node3D) -> void:
 	if target == ship:
 		player_hp = maxi(0, player_hp - ENEMY_DAMAGE)
 	else:
-		enemy_hp = maxi(0, enemy_hp - GUN_DAMAGE)
+		enemy_hp = maxi(0, enemy_hp - hit_damage)
 
 func update_level(dt: float) -> void:
 	refresh_system_buttons()
@@ -372,7 +375,11 @@ func steer_ship(body: CharacterBody3D, platform: Dictionary, turn_rate: float, d
 	var angular_accel := float(platform.torque) / float(platform.inertia)
 	var desired_rate := signf(error) * minf(max_rate, sqrt(2.0 * angular_accel * absf(error)))
 	turn_rate = move_toward(turn_rate, desired_rate, angular_accel * dt)
+	var before_turn := body.transform
 	body.rotation.y += turn_rate * dt
+	if yaw_blocked(body, before_turn):
+		body.transform = before_turn
+		turn_rate = 0.0
 	# Visual bank: AI hulls lean into turns like the player's fighter, so the
 	# bandit reads as a living ship instead of a sliding tile.
 	var bank_limit := deg_to_rad(12.0)
